@@ -551,7 +551,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| self.treemap_view(ui));
-        self.duplicates.update(self.generation);
+        self.duplicates.update(self.generation, self.tree.as_ref());
         if self.show_duplicates
             && let Some(tree) = &self.tree
             && let Some(idx) = self.duplicates.ui(ctx, tree, &mut self.show_duplicates)

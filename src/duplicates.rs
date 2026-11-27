@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use bytesize::ByteSize;
@@ -28,6 +28,38 @@ struct Group {
     logical: u64,
     files: Vec<FileEntry>,
     hash: Option<[u8; 32]>,
+}
+
+/// Files of the same length. A disk can have millions of these, so they
+/// hold only node indices; paths are built for the group being shown or
+/// verified.
+struct Candidates {
+    logical: u64,
+    files: Vec<u32>,
+}
+
+/// Paths in flight to the verification thread at most, so a large scan
+/// never has every candidate path in memory at once.
+const VERIFY_AHEAD: u64 = 20_000;
+
+impl Candidates {
+    fn with_paths(&self, tree: &Tree) -> Group {
+        let files = self
+            .files
+            .iter()
+            .map(|&idx| {
+                let idx = idx as usize;
+                let path = tree.path(idx);
+                FileEntry {
+                    idx,
+                    path: std::path::absolute(&path).unwrap_or(path),
+                    allocated: tree.entry_sizes(idx).allocated,
+                    has_hard_links: tree.hard_link_id(idx).is_some(),
+                }
+            })
+            .collect();
+        Group { logical: self.logical, files, hash: None }
+    }
 }
 
 impl Group {
@@ -58,6 +90,11 @@ struct Job {
     progress: Arc<Progress>,
     receiver: Receiver<Option<Report>>,
     total: usize,
+    /// Feeds candidate groups to the verification thread; dropped once all
+    /// groups are sent.
+    feed: Option<Sender<Group>>,
+    next_group: usize,
+    sent_files: u64,
 }
 
 impl Drop for Job {
@@ -75,7 +112,7 @@ struct Report {
 #[derive(Default)]
 pub struct Finder {
     generation: Option<u64>,
-    candidates: Option<Arc<Vec<Group>>>,
+    candidates: Option<Vec<Candidates>>,
     report: Option<Report>,
     job: Option<Job>,
     group: usize,
@@ -84,12 +121,15 @@ pub struct Finder {
 }
 
 impl Finder {
-    pub fn update(&mut self, generation: u64) {
+    pub fn update(&mut self, generation: u64, tree: Option<&Tree>) {
         if self.generation != Some(generation) {
             *self = Self {
                 generation: Some(generation),
                 ..Self::default()
             };
+        }
+        if let (Some(job), Some(candidates), Some(tree)) = (&mut self.job, &self.candidates, tree) {
+            job.feed(candidates, tree);
         }
         let Some(job) = &self.job else { return };
         let result = match job.receiver.try_recv() {
@@ -128,7 +168,7 @@ impl Finder {
                 .add_enabled(self.job.is_none(), egui::Button::new("Find Candidates"))
                 .clicked()
             {
-                self.candidates = Some(Arc::new(candidates(tree)));
+                self.candidates = Some(candidates(tree));
                 self.report = None;
                 self.verified = false;
                 self.group = 0;
@@ -148,7 +188,8 @@ impl Finder {
                 if ui.button("Cancel").clicked() {
                     job.progress.cancel.store(true, Ordering::Relaxed);
                 }
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                // Frequent frames keep the verification thread fed.
+                ui.ctx().request_repaint_after(Duration::from_millis(if job.feed.is_some() { 16 } else { 100 }));
             }
             export = ui
                 .add_enabled(
@@ -159,20 +200,19 @@ impl Finder {
                 )
                 .clicked();
         });
-        if start && let Some(candidates) = self.candidates.clone() {
+        if start && let Some(candidates) = &self.candidates {
             self.message = None;
             let total = candidates.iter().map(|group| group.files.len()).sum();
             let progress = Arc::new(Progress::default());
             let work_progress = progress.clone();
             let (send, receiver) = mpsc::channel();
+            let (feed, groups) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = send.send(verify(&candidates, &work_progress));
+                let _ = send.send(verify(groups, &work_progress));
             });
-            self.job = Some(Job {
-                progress,
-                receiver,
-                total,
-            });
+            let mut job = Job { progress, receiver, total, feed: Some(feed), next_group: 0, sent_files: 0 };
+            job.feed(candidates, tree);
+            self.job = Some(job);
         }
         if export
             && let Some(report) = &self.report
@@ -209,7 +249,7 @@ impl Finder {
                 self.group = 0;
             }
         }
-        let groups = match (&self.report, self.verified) {
+        let verified = match (&self.report, self.verified) {
             (Some(report), true) => {
                 let savings = report
                     .groups
@@ -227,51 +267,49 @@ impl Finder {
                         report.skipped
                     ));
                 }
-                &report.groups
+                Some(&report.groups)
             }
             _ => {
                 let count = candidates.len();
                 let groups = if count == 1 { "group" } else { "groups" };
                 ui.label(format!("{count} {groups} of files with the same size"));
-                candidates
+                None
             }
         };
-        if groups.is_empty() {
+        let group_count = verified.map_or(candidates.len(), Vec::len);
+        if group_count == 0 {
             return None;
         }
+        // Rows show one group at a time, so paths are built only for what
+        // is on screen.
+        let group_files = |idx: usize| -> (u64, Vec<usize>) {
+            match verified {
+                Some(groups) => (groups[idx].logical, groups[idx].files.iter().map(|file| file.idx).collect()),
+                None => (candidates[idx].logical, candidates[idx].files.iter().map(|&idx| idx as usize).collect()),
+            }
+        };
         let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .id_salt("duplicate_groups")
             .max_height(142.0)
-            .show_rows(ui, row_height, groups.len(), |ui, range| {
+            .show_rows(ui, row_height, group_count, |ui, range| {
                 for idx in range {
-                    let group = &groups[idx];
-                    let first = group.files[0]
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy();
-                    let label = format!(
-                        "{} files · {} each · {first}",
-                        group.files.len(),
-                        ByteSize(group.logical)
-                    );
+                    let (logical, files) = group_files(idx);
+                    let first = tree.name(files[0]).to_string_lossy();
+                    let label = format!("{} files · {} each · {first}", files.len(), ByteSize(logical));
                     ui.selectable_value(&mut self.group, idx, label);
                 }
             });
         ui.separator();
         let mut selected = None;
-        let files = &groups[self.group].files;
+        let (_, files) = group_files(self.group.min(group_count - 1));
         egui::ScrollArea::vertical()
             .id_salt("duplicate_files")
             .max_height(185.0)
             .show_rows(ui, row_height, files.len(), |ui, range| {
-                for file in &files[range] {
-                    if ui
-                        .selectable_label(false, file.path.to_string_lossy())
-                        .clicked()
-                    {
-                        selected = Some(file.idx);
+                for &idx in &files[range] {
+                    if ui.selectable_label(false, tree.path(idx).to_string_lossy()).clicked() {
+                        selected = Some(idx);
                     }
                 }
             });
@@ -279,8 +317,29 @@ impl Finder {
     }
 }
 
-fn candidates(tree: &Tree) -> Vec<Group> {
-    let mut by_length = HashMap::<u64, Vec<usize>>::new();
+impl Job {
+    /// Sends groups with their paths, staying `VERIFY_AHEAD` files ahead of
+    /// the verification thread.
+    fn feed(&mut self, candidates: &[Candidates], tree: &Tree) {
+        let Some(feed) = &self.feed else { return };
+        while self.next_group < candidates.len()
+            && self.sent_files < self.progress.files.load(Ordering::Relaxed) + VERIFY_AHEAD
+        {
+            let group = &candidates[self.next_group];
+            self.sent_files += group.files.len() as u64;
+            self.next_group += 1;
+            if feed.send(group.with_paths(tree)).is_err() {
+                break;
+            }
+        }
+        if self.next_group == candidates.len() {
+            self.feed = None;
+        }
+    }
+}
+
+fn candidates(tree: &Tree) -> Vec<Candidates> {
+    let mut by_length = HashMap::<u64, Vec<u32>>::new();
     let mut seen = HashSet::new();
     for idx in tree.descendants(0) {
         let length = tree.entry_sizes(idx).logical;
@@ -288,35 +347,19 @@ fn candidates(tree: &Tree) -> Vec<Group> {
             && length > 0
             && tree.hard_link_id(idx).is_none_or(|id| seen.insert(id))
         {
-            by_length.entry(length).or_default().push(idx);
+            by_length.entry(length).or_default().push(idx as u32);
         }
     }
     let mut groups: Vec<_> = by_length
         .into_iter()
         .filter(|(_, files)| files.len() > 1)
-        .map(|(logical, files)| Group {
-            logical,
-            hash: None,
-            files: files
-                .into_iter()
-                .map(|idx| {
-                    let path = tree.path(idx);
-                    let path = std::path::absolute(&path).unwrap_or(path);
-                    FileEntry {
-                        idx,
-                        path,
-                        allocated: tree.entry_sizes(idx).allocated,
-                        has_hard_links: tree.hard_link_id(idx).is_some(),
-                    }
-                })
-                .collect(),
-        })
+        .map(|(logical, files)| Candidates { logical, files })
         .collect();
     groups.sort_unstable_by_key(|group| std::cmp::Reverse(group.logical));
     groups
 }
 
-fn verify(candidates: &[Group], progress: &Progress) -> Option<Report> {
+fn verify(candidates: impl IntoIterator<Item = Group>, progress: &Progress) -> Option<Report> {
     let mut report = Report::default();
     let mut buffer = vec![0; 256 * 1024];
     for group in candidates {
@@ -467,8 +510,9 @@ mod tests {
         let tree = scan::scan(&root, &scan::Progress::default()).unwrap();
         let possible = candidates(&tree);
         assert_eq!(possible[0].files.len(), 4);
+        let possible: Vec<Group> = possible.iter().map(|group| group.with_paths(&tree)).collect();
         fs::remove_file(root.join("gone")).unwrap();
-        let report = verify(&possible, &Progress::default()).unwrap();
+        let report = verify(possible.clone(), &Progress::default()).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].files.len(), 2);
@@ -479,9 +523,23 @@ mod tests {
         assert_eq!(output.lines().count(), 3);
         assert!(output.contains("other name"));
         assert!(!output.contains("different"));
+        // The same groups, fed to a verification thread as the UI does.
+        let tree = scan::scan(&root, &scan::Progress::default()).unwrap();
+        let groups = candidates(&tree);
+        let progress = Arc::new(Progress::default());
+        let (feed, receiver) = mpsc::channel();
+        let (_, results) = mpsc::channel();
+        let mut job = Job { progress: progress.clone(), receiver: results, total: 0, feed: Some(feed), next_group: 0, sent_files: 0 };
+        job.feed(&groups, &tree);
+        assert!(job.feed.is_none(), "small scans are sent in one go");
+        let fed = verify(receiver, &progress).unwrap();
+        assert_eq!(fed.groups.len(), 1);
+        assert_eq!(fed.groups[0].files.len(), 2);
+        drop(job);
+
         let stopped = Progress::default();
         stopped.cancel.store(true, Ordering::Relaxed);
-        assert!(verify(&possible, &stopped).is_none());
+        assert!(verify(possible, &stopped).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
