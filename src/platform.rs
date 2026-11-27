@@ -135,6 +135,18 @@ pub fn open(path: &Path) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_full_disk_access() -> std::io::Result<()> {
+    let status = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("System Settings could not open Full Disk Access"))
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn startup_scope_includes_users_and_excludes_dev() {

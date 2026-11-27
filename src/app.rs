@@ -382,7 +382,9 @@ impl App {
                     fmt_size(progress.bytes.load(Ordering::Relaxed)),
                     started.elapsed().as_secs_f32()
                 ));
-                show_read_errors(ui, progress.unreadable_dirs.load(Ordering::Relaxed));
+                if let Err(error) = show_read_errors(ui, progress.unreadable_dirs.load(Ordering::Relaxed)) {
+                    self.error = Some(error.to_string());
+                }
                 let current = progress.current.lock().map(|s| s.clone()).unwrap_or_default();
                 ui.add(egui::Label::new(RichText::new(current).weak().small()).truncate());
                 ui.add_space(10.0);
@@ -392,6 +394,7 @@ impl App {
         if cancel {
             progress.cancel.store(true, Ordering::Relaxed);
         }
+        self.error_dialog(ctx);
     }
 
     fn main_screen(&mut self, ctx: &egui::Context) {
@@ -496,7 +499,9 @@ impl App {
             ui.horizontal(|ui| {
                 let root = &tree.nodes[0];
                 ui.label(format!("{} — {} in {} files", tree.path(0).display(), fmt_size(root.sizes.get(self.size_metric)), root.files));
-                show_read_errors(ui, tree.unreadable_dirs);
+                if let Err(error) = show_read_errors(ui, tree.unreadable_dirs) {
+                    self.error = Some(error.to_string());
+                }
                 if let Some(r) = &self.rescan {
                     ui.separator();
                     ui.spinner();
@@ -907,6 +912,10 @@ impl App {
                 None => {}
             }
         }
+        self.error_dialog(ctx);
+    }
+
+    fn error_dialog(&mut self, ctx: &egui::Context) {
         if let Some(err) = self.error.clone() {
             egui::Window::new("Error").collapsible(false).show(ctx, |ui| {
                 ui.label(err);
@@ -945,11 +954,19 @@ fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool) -> Option<MenuAction> {
     action
 }
 
-fn show_read_errors(ui: &mut egui::Ui, count: u64) {
+fn show_read_errors(ui: &mut egui::Ui, count: u64) -> std::io::Result<()> {
     if count > 0 {
         ui.label(format!("Folders with read errors: {count}"))
-            .on_hover_text("Totals may be incomplete. On macOS, protected folders can require Full Disk Access.");
+            .on_hover_text("Totals may be incomplete");
+        #[cfg(target_os = "macos")]
+        if ui.button("Full Disk Access…")
+            .on_hover_text("Open Privacy & Security settings for protected folders")
+            .clicked()
+        {
+            platform::open_full_disk_access()?;
+        }
     }
+    Ok(())
 }
 
 fn fmt_age(mtime: i64) -> String {
