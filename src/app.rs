@@ -638,20 +638,21 @@ impl App {
     fn status_bar(&mut self, ctx: &egui::Context) {
         let Some(tree) = &self.tree else { return };
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let root = &tree.nodes[0];
-                ui.label(format!("{} — {} in {} files", tree.path(0).display(), fmt_size(root.sizes.get(self.size_metric)), root.files));
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width() / 4.0);
+                    ui.add(egui::Label::new(tree.path(0).display().to_string()).truncate());
+                });
+                ui.label(format!("— {} in {} files", fmt_size(root.sizes.get(self.size_metric)), root.files));
                 if let Err(error) = show_read_errors(ui, tree.unreadable_dirs) {
                     self.error = Some(error.to_string());
                 }
                 if let Some(r) = &self.rescan {
                     ui.separator();
                     ui.spinner();
-                    ui.label(format!(
-                        "Rescanning {} — {} files",
-                        r.path.display(),
-                        r.progress.files.load(Ordering::Relaxed)
-                    ));
+                    ui.label(format!("Rescanning — {} files", r.progress.files.load(Ordering::Relaxed)))
+                        .on_hover_text(r.path.to_string_lossy());
                 }
                 if let Some(job) = &self.file_job {
                     ui.separator();
@@ -671,10 +672,8 @@ impl App {
                     ui.label(format!("{} selected · {}", self.selection.members.len(), fmt_size(size)));
                 } else if let Some(h) = self.hovered.or(self.selection.primary) {
                     ui.separator();
-                    ui.add(
-                        egui::Label::new(format!("{}  ({})", tree.path(h).display(), fmt_size(tree.entry_sizes(h).get(self.size_metric))))
-                            .truncate(),
-                    );
+                    ui.label(fmt_size(tree.entry_sizes(h).get(self.size_metric)));
+                    ui.add(egui::Label::new(tree.path(h).display().to_string()).truncate());
                 }
             });
         });
@@ -1295,6 +1294,50 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn long_status_paths_keep_the_same_panel_height() {
+        let root = std::env::temp_dir().join(format!("dinv-status-test-{}", std::process::id()));
+        let deep = (0..5).fold(root.clone(), |parent, _| parent.join("long-folder-name".repeat(9)));
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("selected-file.txt");
+        fs::write(&file, b"status fixture").unwrap();
+        let mut tree = scan::scan(&root, &Progress::default()).unwrap();
+        let selected = tree.find_path(&file).unwrap();
+        tree.unreadable_dirs = 1;
+        let mut app = App::new(None);
+        app.set_tree(tree);
+
+        let ctx = egui::Context::default();
+        let status_top = |app: &mut App| {
+            let mut bottom = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.status_bar(ctx);
+                bottom = ctx.available_rect().bottom();
+            });
+            bottom
+        };
+
+        let initial = status_top(&mut app);
+        app.hovered = Some(selected);
+        let hovering_long_path = status_top(&mut app);
+        app.hovered = None;
+        let (_tx, rx) = mpsc::channel();
+        app.rescan = Some(Rescan { idx: 0, path: deep.clone(), progress: Arc::default(), rx });
+        let rescanning_long_path = status_top(&mut app);
+        app.rescan = None;
+        app.set_tree(scan::scan(&deep, &Progress::default()).unwrap());
+        let scanning_long_root = status_top(&mut app);
+
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(initial, hovering_long_path);
+        assert_eq!(initial, rescanning_long_path);
+        assert_eq!(initial, scanning_long_root);
+    }
 
     #[test]
     fn uses_click_modifiers_even_if_released_in_the_same_frame() {
