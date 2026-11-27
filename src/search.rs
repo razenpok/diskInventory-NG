@@ -32,6 +32,10 @@ pub enum SortBy {
     Size,
     Files,
     Modified,
+    Owner,
+    Permissions,
+    HardLinks,
+    Storage,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +95,22 @@ pub fn sort_rows(rows: &mut [Row], tree: &Tree, metric: SizeMetric, sort: SortBy
             SortBy::Size => b.sizes.get(metric).cmp(&a.sizes.get(metric)),
             SortBy::Files => b.files.cmp(&a.files),
             SortBy::Modified => second.mtime.cmp(&first.mtime),
+            SortBy::Owner => first
+                .details
+                .map(|details| details.owner)
+                .cmp(&second.details.map(|details| details.owner)),
+            SortBy::Permissions => first
+                .details
+                .map(|details| details.mode)
+                .cmp(&second.details.map(|details| details.mode)),
+            SortBy::HardLinks => second
+                .details
+                .map(|details| details.links)
+                .cmp(&first.details.map(|details| details.links)),
+            SortBy::Storage => first
+                .details
+                .map(|details| details.storage)
+                .cmp(&second.details.map(|details| details.storage)),
         };
         let order = if reverse { order.reverse() } else { order };
         order.then_with(|| a.idx.cmp(&b.idx))

@@ -49,8 +49,10 @@ downloads, caches and VM images jump right out.
 - **Duplicate finder** — group nonempty files by size, verify contents with SHA-256,
   estimate potential on-disk savings, and export verified groups to CSV.
 - **Zoom** into any folder (double-click or <kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↓</kbd>) and back out (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↑</kbd>).
-- **Act on it** — show in Finder / Explorer / your file manager (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>R</kbd>), Open, or Move to Trash (Recycle Bin on Windows);
-  the view updates instantly without a rescan.
+- **File management** — Command-click (Ctrl-click on Windows and Linux) or Shift-click
+  in the hierarchy or Browse. Reveal, move, or send the selection to Trash.
+  Stop a running batch between items. Browse can sort ownership, permissions,
+  hard-link count, and storage status on macOS and Linux.
 - **Rescan just one folder** after cleaning up (right-click → *Rescan This Folder*),
   in the background. Rescans preserve selection, zoom and expanded folders where possible.
 - **Volume list** on launch that follows disks as they are mounted and unmounted.

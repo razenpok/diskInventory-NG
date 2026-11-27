@@ -77,6 +77,7 @@ pub struct Node {
     pub files: u64,
     /// Modification time, seconds since the Unix epoch.
     pub mtime: i64,
+    pub details: Option<platform::EntryDetails>,
 }
 
 pub struct KindStat {
@@ -288,6 +289,7 @@ impl Tree {
         node.sizes = root.sizes;
         node.files = root.files;
         node.mtime = root.mtime;
+        node.details = root.details;
         node.read_error = root.read_error;
 
         if metric != SizeMetric::Allocated {
@@ -345,8 +347,8 @@ pub struct Progress {
 /// Result of scanning one directory entry, before it is flattened into the
 /// arena. Built in parallel, one task per directory.
 enum Entry {
-    File { name: OsString, sizes: Sizes, mtime: i64, link: Option<FileId>, regular: bool },
-    Dir { name: OsString, mtime: i64, contents: Directory },
+    File { name: OsString, sizes: Sizes, mtime: i64, link: Option<FileId>, regular: bool, details: Option<platform::EntryDetails> },
+    Dir { name: OsString, mtime: i64, contents: Directory, details: Option<platform::EntryDetails> },
 }
 
 #[derive(Default)]
@@ -397,7 +399,7 @@ impl Walker<'_> {
             if md.is_dir() {
                 let child_path = entry.path();
                 if !platform::SKIP_DIRS.iter().any(|d| child_path == Path::new(d)) {
-                    dirs.push((name, platform::mtime(&md), child_path));
+                    dirs.push((name, platform::mtime(&md), child_path, platform::entry_details(&md)));
                 }
             } else {
                 let link = platform::hard_link_id(&md);
@@ -406,7 +408,7 @@ impl Walker<'_> {
                 if link.is_none_or(|id| self.seen_inodes.lock().unwrap().insert(id)) {
                     bytes += sizes.allocated;
                 }
-                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md), link, regular: md.is_file() });
+                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md), link, regular: md.is_file(), details: platform::entry_details(&md) });
             }
         }
         self.progress.files.fetch_add(count, Ordering::Relaxed);
@@ -415,7 +417,7 @@ impl Walker<'_> {
 
         let subdirs: Vec<Entry> = dirs
             .into_par_iter()
-            .map(|(name, mtime, p)| Entry::Dir { name, mtime, contents: self.walk(&p) })
+            .map(|(name, mtime, p, details)| Entry::Dir { name, mtime, contents: self.walk(&p), details })
             .collect();
         files.extend(subdirs);
         Directory { entries: files, read_error }
@@ -457,6 +459,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
         kind: NO_KIND,
         files: 0,
         mtime: md.as_ref().map_or(0, platform::mtime),
+        details: md.as_ref().and_then(platform::entry_details),
     });
     s.add_children(0, contents.entries);
     Some(s.finish())
@@ -484,7 +487,7 @@ impl Scanner {
         for entry in entries {
             let child = self.nodes.len();
             match entry {
-                Entry::File { name, mut sizes, mtime, link, regular } => {
+                Entry::File { name, mut sizes, mtime, link, regular, details } => {
                     if let Some(id) = link {
                         self.hard_links.insert(child, HardLink { id, sizes });
                         if !self.credited_links.insert(id) {
@@ -506,9 +509,10 @@ impl Scanner {
                         kind,
                         files: 1,
                         mtime,
+                        details,
                     });
                 }
-                Entry::Dir { name, mtime, contents } => {
+                Entry::Dir { name, mtime, contents, details } => {
                     self.nodes.push(Node {
                         name,
                         parent: Some(idx),
@@ -520,6 +524,7 @@ impl Scanner {
                         kind: NO_KIND,
                         files: 0,
                         mtime,
+                        details,
                     });
                     self.add_children(child, contents.entries);
                 }

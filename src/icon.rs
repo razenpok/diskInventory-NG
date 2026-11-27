@@ -32,6 +32,7 @@ fn sample_tree() -> Tree {
         kind,
         files: 0,
         mtime: 0,
+        details: None,
     };
     let mut nodes = vec![node(None, 0, true, NO_KIND)];
     for files in SAMPLE {

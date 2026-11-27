@@ -14,6 +14,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 
+use crate::file_actions::{Action as FileAction, Job as FileJob, Request as FileRequest, Selection};
 use crate::platform::{self, CMD, REVEAL_LABEL};
 use crate::scan::{self, Progress, SizeMetric, Tree, NO_KIND};
 use crate::search::{self, BrowseMode, SortBy};
@@ -68,6 +69,8 @@ struct Rescan {
 struct ViewState {
     zoom: PathBuf,
     selected: Option<PathBuf>,
+    members: Vec<PathBuf>,
+    anchor: Option<PathBuf>,
     expanded: Vec<PathBuf>,
     kind_filter: Option<String>,
 }
@@ -83,7 +86,7 @@ pub struct App {
     generation: u64,
     size_metric: SizeMetric,
     zoom: usize,
-    selected: Option<usize>,
+    selection: Selection,
     hovered: Option<usize>,
     expanded: HashSet<usize>,
     scroll_to_selection: bool,
@@ -92,13 +95,17 @@ pub struct App {
     browse_mode: BrowseMode,
     browse_sort: SortBy,
     browse_reverse: bool,
+    browse_details: bool,
     search: String,
     list: Option<ListCache>,
     show_list: bool,
     show_inspector: bool,
     show_duplicates: bool,
     duplicates: crate::duplicates::Finder,
-    confirm_trash: Option<usize>,
+    file_request: Option<FileRequest>,
+    file_job: Option<FileJob>,
+    close_after_file_job: bool,
+    file_notice: Option<String>,
     error: Option<String>,
     volumes: Vec<Volume>,
     volumes_refreshed: Instant,
@@ -113,7 +120,7 @@ impl App {
             generation: 0,
             size_metric: SizeMetric::default(),
             zoom: 0,
-            selected: None,
+            selection: Selection::default(),
             hovered: None,
             expanded: HashSet::new(),
             scroll_to_selection: false,
@@ -122,13 +129,17 @@ impl App {
             browse_mode: BrowseMode::default(),
             browse_sort: SortBy::default(),
             browse_reverse: false,
+            browse_details: false,
             search: String::new(),
             list: None,
             show_list: false,
             show_inspector: true,
             show_duplicates: false,
             duplicates: crate::duplicates::Finder::default(),
-            confirm_trash: None,
+            file_request: None,
+            file_job: None,
+            close_after_file_job: false,
+            file_notice: None,
             error: None,
             volumes: volumes::list(),
             volumes_refreshed: Instant::now(),
@@ -141,8 +152,11 @@ impl App {
     }
 
     fn start_scan(&mut self, path: PathBuf) {
+        if self.file_job.is_some() {
+            return;
+        }
         self.duplicates = crate::duplicates::Finder::default();
-        self.confirm_trash = None;
+        self.file_request = None;
         if let Some(rescan) = self.rescan.take() {
             rescan.progress.cancel.store(true, Ordering::Relaxed);
         }
@@ -159,7 +173,7 @@ impl App {
     /// background — handy after cleaning up, without rescanning everything.
     fn rescan_folder(&mut self, idx: usize) {
         let Some(tree) = &self.tree else { return };
-        if self.rescan.is_some() {
+        if self.rescan.is_some() || self.file_job.is_some() {
             return;
         }
         let idx = if tree.nodes[idx].is_dir { idx } else { tree.nodes[idx].parent.unwrap_or(0) };
@@ -167,7 +181,7 @@ impl App {
             // The scan root itself: that is a full rescan.
             return self.start_scan(tree.path(0));
         }
-        self.confirm_trash = None;
+        self.file_request = None;
         let path = tree.path(idx);
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
@@ -218,7 +232,9 @@ impl App {
         let tree = self.tree.as_ref()?;
         Some(ViewState {
             zoom: tree.path(self.zoom),
-            selected: self.selected.map(|idx| tree.path(idx)),
+            selected: self.selection.primary.map(|idx| tree.path(idx)),
+            members: self.selection.members.iter().map(|&idx| tree.path(idx)).collect(),
+            anchor: self.selection.anchor.map(|idx| tree.path(idx)),
             expanded: self.expanded.iter().map(|&idx| tree.path(idx)).collect(),
             kind_filter: self.kind_filter.map(|idx| tree.kinds[idx as usize].name.clone()),
         })
@@ -226,14 +242,19 @@ impl App {
 
     fn restore_view(&mut self, view: Option<ViewState>) {
         self.zoom = 0;
-        self.selected = None;
+        self.selection.replace(None);
         self.expanded = HashSet::from([0]);
         self.kind_filter = None;
         self.scroll_to_selection = false;
 
         let (Some(view), Some(tree)) = (view, &self.tree) else { return };
         self.zoom = surviving_path(tree, &view.zoom).unwrap_or(0);
-        self.selected = view.selected.as_deref().and_then(|path| surviving_path(tree, path));
+        self.selection.members = view.members.iter().filter_map(|path| tree.find_path(path)).collect();
+        self.selection.primary = view.selected.as_deref().and_then(|path| tree.find_path(path))
+            .or_else(|| self.selection.members.iter().min().copied())
+            .or_else(|| view.selected.as_deref().and_then(|path| surviving_path(tree, path)));
+        self.selection.members.extend(self.selection.primary);
+        self.selection.anchor = view.anchor.as_deref().and_then(|path| tree.find_path(path)).or(self.selection.primary);
         self.expanded = view.expanded.iter().filter_map(|path| tree.find_path(path)).collect();
         self.kind_filter = view.kind_filter.and_then(|name| {
             tree.kinds.iter().position(|kind| kind.name == name && kind.count > 0).map(|idx| idx as u32)
@@ -241,12 +262,30 @@ impl App {
     }
 
     fn select(&mut self, idx: usize) {
-        let Some(tree) = &self.tree else { return };
-        self.selected = Some(idx);
-        let mut p = tree.nodes[idx].parent;
-        while let Some(i) = p {
-            self.expanded.insert(i);
-            p = tree.nodes[i].parent;
+        self.selection.replace(Some(idx));
+        self.focus_selection();
+    }
+
+    fn select_row(&mut self, idx: usize, order: impl IntoIterator<Item = usize>, modifiers: egui::Modifiers) {
+        self.selection.click(idx, order, modifiers.command, modifiers.shift);
+        self.focus_selection();
+    }
+
+    fn context_selection(&mut self, idx: usize) {
+        if self.selection.members.contains(&idx) {
+            self.selection.primary = Some(idx);
+        } else {
+            self.selection.replace(Some(idx));
+        }
+        self.focus_selection();
+    }
+
+    fn focus_selection(&mut self) {
+        let (Some(tree), Some(idx)) = (&self.tree, self.selection.primary) else { return };
+        let mut parent = tree.nodes[idx].parent;
+        while let Some(idx) = parent {
+            self.expanded.insert(idx);
+            parent = tree.nodes[idx].parent;
         }
         if !tree.is_ancestor(self.zoom, idx) {
             self.zoom = 0;
@@ -255,7 +294,7 @@ impl App {
     }
 
     fn zoom_in(&mut self) {
-        let (Some(tree), Some(sel)) = (&self.tree, self.selected) else { return };
+        let (Some(tree), Some(sel)) = (&self.tree, self.selection.primary) else { return };
         // Zoom to the child of the current zoom root on the way to the selection.
         let mut target = sel;
         while let Some(p) = tree.nodes[target].parent {
@@ -289,32 +328,98 @@ impl App {
         }
     }
 
-    fn trash(&mut self, idx: usize) {
-        let Some(tree) = &mut self.tree else { return };
-        if self.rescan.is_some() {
+    fn reveal_selection(&self) {
+        let Some(tree) = &self.tree else { return };
+        let mut selected = self.selection.top_level(tree);
+        if selected.is_empty() {
+            selected.extend(self.selection.primary);
+        }
+        let paths: Vec<_> = selected.into_iter().map(|idx| {
+            let path = tree.path(idx);
+            std::path::absolute(&path).unwrap_or(path)
+        }).collect();
+        platform::reveal_many(&paths);
+    }
+
+    fn can_manage_files(&self) -> bool {
+        self.file_request.is_none() && self.file_job.is_none() && self.rescan.is_none()
+            && self.selection.members.iter().any(|&idx| idx != 0)
+    }
+
+    fn request_file_action(&mut self, action: FileAction) {
+        if !self.can_manage_files() {
             return;
         }
-        if let Err(e) = trash::delete(tree.path(idx)) {
-            self.error = Some(format!("Could not move to Trash: {e}"));
+        let Some(tree) = &self.tree else { return };
+        let items = self.selection.top_level(tree).into_iter()
+            .map(|idx| crate::file_actions::Item::from_tree(tree, idx)).collect();
+        self.file_request = Some(FileRequest { action, items });
+    }
+
+    fn pick_move_destination(&mut self) {
+        if self.can_manage_files() && let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.request_file_action(FileAction::Move(folder));
+        }
+    }
+
+    fn poll_file_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.file_job else { return };
+        let outcome = match job.poll() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.file_job = None;
+                self.error = Some("The file operation ended unexpectedly. Rescan to refresh the results.".into());
+                return;
+            }
+        };
+        self.file_job = None;
+        let count = outcome.completed.len();
+        let staged = if outcome.stopped { "Stopped · " } else { "" };
+        let result = match outcome.action {
+            FileAction::Trash => "moved to Trash",
+            FileAction::Move(_) => "moved",
+        };
+        let notice = format!("{staged}{count} of {} items {result}", outcome.total);
+        if !outcome.failures.is_empty() {
+            let failures = outcome.failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n");
+            self.error = Some(format!("{notice}\n{} failed\n{failures}", outcome.failures.len()));
+        }
+        self.file_notice = Some(notice);
+        if count == 0 {
             return;
         }
-        let parent = tree.nodes[idx].parent.unwrap_or(0);
-        if tree.is_ancestor(idx, self.zoom) {
-            self.zoom = parent;
+
+        match outcome.action {
+            FileAction::Trash => {
+                let view = self.view_state();
+                if let Some(tree) = &mut self.tree {
+                    for idx in outcome.completed {
+                        tree.remove(idx, self.size_metric);
+                    }
+                }
+                self.restore_view(view);
+                self.hovered = None;
+                self.generation += 1;
+            }
+            FileAction::Move(_) => {
+                if let Some(tree) = &self.tree {
+                    self.start_scan(tree.path(0));
+                }
+            }
         }
-        tree.remove(idx, self.size_metric);
-        self.expanded.retain(|&child| !tree.is_ancestor(idx, child));
-        self.hovered = None;
-        self.selected = Some(parent);
-        self.generation += 1;
     }
 
     fn apply(&mut self, action: MenuAction, idx: usize) {
         match action {
-            MenuAction::Reveal => self.reveal(idx),
+            MenuAction::Reveal => self.reveal_selection(),
             MenuAction::Open => self.open(idx),
             MenuAction::ZoomIn => self.zoom_in(),
-            MenuAction::Trash => self.confirm_trash = Some(idx),
+            MenuAction::Trash => self.request_file_action(FileAction::Trash),
+            MenuAction::Move => self.pick_move_destination(),
             MenuAction::Rescan => self.rescan_folder(idx),
         }
     }
@@ -417,6 +522,10 @@ impl App {
     }
 
     fn main_screen(&mut self, ctx: &egui::Context) {
+        self.poll_file_job(ctx);
+        if !matches!(self.screen, Screen::Main) {
+            return;
+        }
         self.poll_rescan(ctx);
         self.shortcuts(ctx);
         self.toolbar(ctx);
@@ -449,12 +558,13 @@ impl App {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (zin, zout, up, reveal) = ctx.input(|i| {
+        let (zin, zout, up, reveal, trash) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(Key::ArrowDown),
                 i.modifiers.command && i.key_pressed(Key::ArrowUp),
                 !i.modifiers.command && i.key_pressed(Key::ArrowUp) && i.modifiers.alt,
                 i.modifiers.command && i.key_pressed(Key::R),
+                i.key_pressed(Key::Delete),
             )
         });
         if zin {
@@ -464,25 +574,27 @@ impl App {
             self.zoom_out();
         }
         if up
-            && let (Some(t), Some(s)) = (&self.tree, self.selected)
+            && let (Some(t), Some(s)) = (&self.tree, self.selection.primary)
                 && let Some(p) = t.nodes[s].parent {
                     self.select(p);
                 }
-        if reveal
-            && let Some(s) = self.selected {
-                self.reveal(s);
-            }
+        if reveal && self.selection.primary.is_some() {
+            self.reveal_selection();
+        }
+        if trash && self.file_request.is_none() {
+            self.request_file_action(FileAction::Trash);
+        }
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
         let previous_metric = self.size_metric;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let has_sel = self.selected.is_some();
-                if ui.button("⏏ Volumes").clicked() {
+                let has_sel = self.selection.primary.is_some();
+                if ui.add_enabled(self.file_job.is_none(), egui::Button::new("⏏ Volumes")).clicked() {
                     self.screen = Screen::Start;
                 }
-                if ui.button("⟳ Rescan").clicked()
+                if ui.add_enabled(self.file_job.is_none(), egui::Button::new("⟳ Rescan")).clicked()
                     && let Some(t) = &self.tree {
                         self.start_scan(t.path(0));
                     }
@@ -495,10 +607,13 @@ impl App {
                 }
                 ui.separator();
                 if ui.add_enabled(has_sel, egui::Button::new(REVEAL_LABEL)).on_hover_text(format!("{CMD}R")).clicked() {
-                    self.reveal(self.selected.unwrap());
+                    self.reveal_selection();
                 }
-                if ui.add_enabled(has_sel && self.rescan.is_none(), egui::Button::new("🗑 Move to Trash")).clicked() {
-                    self.confirm_trash = self.selected;
+                if ui.add_enabled(self.can_manage_files(), egui::Button::new("Move to Folder…")).clicked() {
+                    self.pick_move_destination();
+                }
+                if ui.add_enabled(self.can_manage_files(), egui::Button::new("Move to Trash…")).clicked() {
+                    self.request_file_action(FileAction::Trash);
                 }
                 ui.separator();
                 egui::ComboBox::from_id_salt("size_metric")
@@ -523,7 +638,7 @@ impl App {
     fn status_bar(&mut self, ctx: &egui::Context) {
         let Some(tree) = &self.tree else { return };
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let root = &tree.nodes[0];
                 ui.label(format!("{} — {} in {} files", tree.path(0).display(), fmt_size(root.sizes.get(self.size_metric)), root.files));
                 if let Err(error) = show_read_errors(ui, tree.unreadable_dirs) {
@@ -538,10 +653,26 @@ impl App {
                         r.progress.files.load(Ordering::Relaxed)
                     ));
                 }
-                if let Some(h) = self.hovered.or(self.selected) {
+                if let Some(job) = &self.file_job {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label(format!("{} · {} of {}", job.label(), job.processed(), job.total));
+                    if ui.button("Stop").on_hover_text("Finish the current item, then stop").clicked() {
+                        job.stop();
+                    }
+                } else if let Some(notice) = &self.file_notice {
+                    ui.separator();
+                    ui.label(notice);
+                }
+                if self.selection.members.len() > 1 {
+                    let size: u64 = self.selection.top_level(tree).iter()
+                        .map(|&idx| tree.nodes[idx].sizes.get(self.size_metric)).sum();
+                    ui.separator();
+                    ui.label(format!("{} selected · {}", self.selection.members.len(), fmt_size(size)));
+                } else if let Some(h) = self.hovered.or(self.selection.primary) {
                     ui.separator();
                     ui.add(
-                        egui::Label::new(format!("{}  ({})", tree.path(h).display(), fmt_size(tree.nodes[h].sizes.get(self.size_metric))))
+                        egui::Label::new(format!("{}  ({})", tree.path(h).display(), fmt_size(tree.entry_sizes(h).get(self.size_metric))))
                             .truncate(),
                     );
                 }
@@ -551,7 +682,7 @@ impl App {
 
     fn hierarchy(&mut self, ui: &mut egui::Ui) {
         let Some(tree) = &self.tree else { return };
-        let rescan_busy = self.rescan.is_some();
+        let rescan_busy = self.rescan.is_some() || self.file_job.is_some();
         let rescanning = self.rescan.as_ref().map(|r| r.idx);
 
         // Flatten the expanded part of the tree into rows.
@@ -569,7 +700,7 @@ impl App {
         let row_h = ui.spacing().interact_size.y;
         let mut area = ScrollArea::both().auto_shrink(false);
         if std::mem::take(&mut self.scroll_to_selection)
-            && let Some(pos) = rows.iter().position(|&(i, _)| Some(i) == self.selected) {
+            && let Some(pos) = rows.iter().position(|&(i, _)| Some(i) == self.selection.primary) {
                 let step = row_h + ui.spacing().item_spacing.y;
                 let target = pos as f32 * step - ui.available_height() / 2.0;
                 area = area.vertical_scroll_offset(target.max(0.0));
@@ -578,6 +709,7 @@ impl App {
         let mut clicked = None;
         let mut toggled = None;
         let mut zoom_to = None;
+        let mut secondary = None;
         let mut action = None;
         area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for &(idx, depth) in &rows[range] {
@@ -598,7 +730,7 @@ impl App {
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     ui.painter().rect_filled(r, 2.0, color);
-                    let resp = ui.selectable_label(self.selected == Some(idx), n.name.to_string_lossy());
+                    let resp = ui.selectable_label(self.selection.members.contains(&idx), n.name.to_string_lossy());
                     if rescanning == Some(idx) {
                         ui.spinner();
                     }
@@ -612,35 +744,39 @@ impl App {
                         zoom_to = Some(idx);
                     }
                     if resp.secondary_clicked() {
-                        clicked = Some(idx);
+                        secondary = Some(idx);
                     }
                     resp.context_menu(|ui| {
-                        if let Some(a) = menu_actions(ui, rescan_busy) {
+                        if let Some(a) = menu_actions(ui, rescan_busy, idx != 0) {
                             action = Some((a, idx));
                         }
                     });
                     let size = n.sizes.get(self.size_metric);
                     let parent_size = n.parent.map(|p| tree.nodes[p].sizes.get(self.size_metric)).unwrap_or(size).max(1);
                     let pct = size as f32 / parent_size as f32;
-                    ui.label(RichText::new(fmt_size(size)).weak());
+                    let entry_size = tree.entry_sizes(idx).get(self.size_metric);
+                    let size_label = ui.label(RichText::new(fmt_size(entry_size)).weak());
+                    if entry_size != size {
+                        size_label.on_hover_text("The scan counts these hard-linked bytes under another path");
+                    }
                     ui.add(egui::ProgressBar::new(pct).desired_width(50.0).desired_height(8.0));
                 });
             }
         });
-        if let Some((a, idx)) = action {
-            self.select(idx);
-            self.apply(a, idx);
-        }
-
         if let Some(t) = toggled
             && !self.expanded.remove(&t) {
                 self.expanded.insert(t);
             }
         if let Some(c) = clicked {
-            self.selected = Some(c);
-            if self.tree.as_ref().is_some_and(|t| !t.is_ancestor(self.zoom, c)) {
-                self.zoom = 0;
-            }
+            let modifiers = ui.input(click_modifiers);
+            self.select_row(c, rows.iter().map(|&(idx, _)| idx), modifiers);
+        }
+        if let Some(idx) = secondary {
+            self.context_selection(idx);
+        }
+        if let Some((a, idx)) = action {
+            self.context_selection(idx);
+            self.apply(a, idx);
         }
         if let Some(z) = zoom_to {
             self.zoom = z;
@@ -650,7 +786,7 @@ impl App {
 
     fn kinds_panel(&mut self, ui: &mut egui::Ui) {
         let Some(tree) = &self.tree else { return };
-        let selected_kind = self.selected.map(|s| tree.nodes[s].kind);
+        let selected_kind = self.selection.primary.map(|s| tree.nodes[s].kind);
         let inspector_h = if self.show_inspector { 230.0 } else { 0.0 };
 
         let export = ui.horizontal_wrapped(|ui| {
@@ -707,11 +843,12 @@ impl App {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let Some(tree) = &self.tree else { return };
         ui.heading("Inspector");
-        let Some(sel) = self.selected else {
+        let Some(sel) = self.selection.primary else {
             ui.label(RichText::new("Nothing selected").weak());
             return;
         };
         let n = &tree.nodes[sel];
+        let sizes = tree.entry_sizes(sel);
         let total = tree.nodes[0].sizes.get(self.size_metric).max(1);
         egui::Grid::new("inspector").num_columns(2).show(ui, |ui| {
             ui.label("Name");
@@ -725,13 +862,16 @@ impl App {
             ui.label(tree.kind_name(sel));
             ui.end_row();
             for metric in [SizeMetric::Allocated, SizeMetric::Logical] {
-                let size = n.sizes.get(metric);
+                let size = sizes.get(metric);
                 ui.label(metric.label());
                 ui.label(format!("{} ({} bytes)", fmt_size(size), size));
                 ui.end_row();
             }
-            ui.label("Share");
-            ui.label(format!("{:.2} % of total", n.sizes.get(self.size_metric) as f64 * 100.0 / total as f64));
+            ui.label("Share of Scan");
+            let share = ui.label(format!("{:.2} %", n.sizes.get(self.size_metric) as f64 * 100.0 / total as f64));
+            if n.sizes != sizes {
+                share.on_hover_text("The scan counts these hard-linked bytes under another path");
+            }
             ui.end_row();
             if n.is_dir {
                 ui.label("Files");
@@ -754,7 +894,7 @@ impl App {
 
     fn treemap_view(&mut self, ui: &mut egui::Ui) {
         let Some(tree) = &self.tree else { return };
-        let rescan_busy = self.rescan.is_some();
+        let rescan_busy = self.rescan.is_some() || self.file_job.is_some();
         let rect = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).max(1.0) as usize, (rect.height() * ppp).max(1.0) as usize];
@@ -805,7 +945,7 @@ impl App {
         };
 
         // Outline the selection (or its closest visible ancestor).
-        if let Some(mut s) = self.selected {
+        if let Some(mut s) = self.selection.primary {
             loop {
                 if let Some(&r) = cache.layout.rects.get(&s) {
                     painter.rect_stroke(to_screen(r).shrink(1.0), 0.0, Stroke::new(2.0_f32, Color32::WHITE));
@@ -831,16 +971,24 @@ impl App {
         }
 
         let hovered = self.hovered;
-        if (resp.clicked() || resp.secondary_clicked())
-            && let Some(h) = hovered {
-                self.select(h);
+        if let Some(h) = hovered {
+            if resp.secondary_clicked() {
+                self.context_selection(h);
+            } else if resp.clicked() {
+                let modifiers = ui.input(click_modifiers);
+                self.select_row(h, [h], modifiers);
             }
+        }
         if resp.double_clicked() && hovered.is_some() {
             self.zoom_in();
         }
         let mut action = None;
-        resp.context_menu(|ui| action = menu_actions(ui, rescan_busy));
-        if let (Some(a), Some(sel)) = (action, self.selected) {
+        resp.context_menu(|ui| {
+            if let Some(idx) = self.selection.primary {
+                action = menu_actions(ui, rescan_busy, idx != 0);
+            }
+        });
+        if let (Some(a), Some(sel)) = (action, self.selection.primary) {
             self.apply(a, sel);
         }
     }
@@ -873,6 +1021,9 @@ impl App {
                         "Use AND, OR, NOT, parentheses, quoted text, and wildcards such as *.log.\n\
                          Fields include path:, kind:, re:, size:>100MiB, allocated:>1GiB, and modified:>=2026-01-01.",
                     );
+                    if cfg!(unix) {
+                        ui.toggle_value(&mut self.browse_details, "Metadata");
+                    }
                 });
 
                 ui.horizontal(|ui| {
@@ -880,6 +1031,12 @@ impl App {
                     self.browse_sort_column(ui, SortBy::Size, self.size_metric.label(), 112.0);
                     self.browse_sort_column(ui, SortBy::Files, "Files", 60.0);
                     self.browse_sort_column(ui, SortBy::Modified, "Modified", 112.0);
+                    if self.browse_details {
+                        self.browse_sort_column(ui, SortBy::Owner, "Owner ID", 75.0);
+                        self.browse_sort_column(ui, SortBy::Permissions, "Mode", 65.0);
+                        self.browse_sort_column(ui, SortBy::HardLinks, "Links", 55.0);
+                        self.browse_sort_column(ui, SortBy::Storage, "Storage", 90.0);
+                    }
                     ui.label("Location");
                 });
 
@@ -908,10 +1065,14 @@ impl App {
                     ui.label("No matches");
                     return;
                 }
-                let result_label = if self.browse_mode == BrowseMode::Files { "files" } else { "folders" };
-                ui.label(format!("{} {result_label}", rows.len()));
+                let result_label = if self.browse_mode == BrowseMode::Files { "file" } else { "folder" };
+                let plural = if rows.len() == 1 { "" } else { "s" };
+                ui.label(format!("{} {result_label}{plural}", rows.len()));
 
                 let mut clicked = None;
+                let mut secondary = None;
+                let mut action = None;
+                let busy = self.rescan.is_some() || self.file_job.is_some();
                 let row_h = ui.spacing().interact_size.y;
                 ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
                     for row in &rows[range] {
@@ -919,14 +1080,25 @@ impl App {
                         let node = &tree.nodes[idx];
                         ui.horizontal(|ui| {
                             let name = node.name.to_string_lossy();
-                            if ui.add_sized([190.0, row_h], egui::SelectableLabel::new(self.selected == Some(idx), &*name))
-                                .on_hover_text(&*name).clicked()
-                            {
+                            let response = ui.add_sized([190.0, row_h], egui::SelectableLabel::new(self.selection.members.contains(&idx), &*name))
+                                .on_hover_text(&*name);
+                            if response.clicked() {
                                 clicked = Some(idx);
                             }
+                            if response.secondary_clicked() {
+                                secondary = Some(idx);
+                            }
+                            response.context_menu(|ui| {
+                                if let Some(choice) = menu_actions(ui, busy, idx != 0) {
+                                    action = Some((choice, idx));
+                                }
+                            });
                             ui.add_sized([112.0, row_h], egui::Label::new(fmt_size(row.sizes.get(self.size_metric))));
                             ui.add_sized([60.0, row_h], egui::Label::new(row.files.to_string()));
                             ui.add_sized([112.0, row_h], egui::Label::new(fmt_age(node.mtime)));
+                            if self.browse_details {
+                                metadata_cells(ui, row_h, node.details);
+                            }
                             let parent = tree.path(node.parent.unwrap_or(0));
                             ui.add(egui::Label::new(parent.to_string_lossy()).truncate())
                                 .on_hover_text(parent.to_string_lossy());
@@ -934,46 +1106,78 @@ impl App {
                     }
                 });
                 if let Some(idx) = clicked {
-                    self.select(idx);
+                    let modifiers = ui.input(click_modifiers);
+                    let order = if modifiers.shift { rows.iter().map(|row| row.idx).collect() } else { Vec::new() };
+                    self.select_row(idx, order, modifiers);
+                }
+                if let Some(idx) = secondary {
+                    self.context_selection(idx);
+                }
+                if let Some((choice, idx)) = action {
+                    self.context_selection(idx);
+                    self.apply(choice, idx);
                 }
             });
     }
 
     fn browse_sort_column(&mut self, ui: &mut egui::Ui, sort: SortBy, label: &str, width: f32) {
         let active = self.browse_sort == sort;
-        let descending = (sort != SortBy::Name) != self.browse_reverse;
-        let title = if active { format!("{label} {}", if descending { "↓" } else { "↑" }) } else { label.into() };
-        if ui.add_sized([width, ui.spacing().interact_size.y], egui::Button::new(title).selected(active)).clicked() {
+        let descending = matches!(sort, SortBy::Size | SortBy::Files | SortBy::Modified | SortBy::HardLinks) != self.browse_reverse;
+        let response = ui.add_sized([width, ui.spacing().interact_size.y], egui::Button::new(label).selected(active));
+        if active {
+            response.clone().on_hover_text(if descending { "Descending" } else { "Ascending" });
+            let rect = response.rect;
+            let center = egui::pos2(rect.right() - 8.0, rect.center().y);
+            let tip = if descending { 2.0 } else { -2.0 };
+            let points = vec![center + Vec2::new(-3.0, -tip), center + Vec2::new(3.0, -tip), center + Vec2::new(0.0, tip)];
+            ui.painter().add(egui::Shape::convex_polygon(points, ui.visuals().text_color(), Stroke::NONE));
+        }
+        if response.clicked() {
             self.browse_reverse = active && !self.browse_reverse;
             self.browse_sort = sort;
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(idx) = self.confirm_trash {
-            let name = self.tree.as_ref().map(|t| t.path(idx).display().to_string()).unwrap_or_default();
+        if let Some(request) = &self.file_request {
+            let label = request.action.label();
             let mut decision = None;
-            egui::Window::new("Move to Trash?")
+            egui::Window::new(label)
                 .collapsible(false)
                 .resizable(false)
+                .max_width(550.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(format!("Move \"{name}\" to the Trash?"));
+                    let total = request.items.len();
+                    match &request.action {
+                        FileAction::Trash => { ui.label(format!("Move {total} selected items to the Trash?")); }
+                        FileAction::Move(folder) => {
+                            ui.label(format!("Move {total} selected items to {}?", folder.display()));
+                        }
+                    }
+                    for item in request.items.iter().take(5) {
+                        ui.label(item.path.to_string_lossy());
+                    }
+                    if total > 5 {
+                        ui.label(format!("… and {} more", total - 5));
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             decision = Some(false);
                         }
-                        if ui.button("Move to Trash").clicked() {
+                        if ui.button(label).clicked() {
                             decision = Some(true);
                         }
                     });
                 });
             match decision {
                 Some(true) => {
-                    self.confirm_trash = None;
-                    self.trash(idx);
+                    if let Some(request) = self.file_request.take() {
+                        self.file_notice = None;
+                        self.file_job = Some(FileJob::start(request));
+                    }
                 }
-                Some(false) => self.confirm_trash = None,
+                Some(false) => self.file_request = None,
                 None => {}
             }
         }
@@ -998,18 +1202,20 @@ enum MenuAction {
     Open,
     ZoomIn,
     Trash,
+    Move,
     Rescan,
 }
 
 /// Context menu shared by the hierarchy and the treemap.
-fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool) -> Option<MenuAction> {
+fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool, can_move: bool) -> Option<MenuAction> {
     let mut action = None;
     for (label, a, enabled) in [
         (REVEAL_LABEL, MenuAction::Reveal, true),
         ("Open", MenuAction::Open, true),
         ("Zoom In", MenuAction::ZoomIn, true),
         ("Rescan This Folder", MenuAction::Rescan, !rescan_busy),
-        ("Move to Trash…", MenuAction::Trash, !rescan_busy),
+        ("Move to Folder…", MenuAction::Move, !rescan_busy && can_move),
+        ("Move to Trash…", MenuAction::Trash, !rescan_busy && can_move),
     ] {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             action = Some(a);
@@ -1017,6 +1223,27 @@ fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool) -> Option<MenuAction> {
         }
     }
     action
+}
+
+fn metadata_cells(ui: &mut egui::Ui, height: f32, details: Option<platform::EntryDetails>) {
+    if let Some(details) = details {
+        ui.add_sized([75.0, height], egui::Label::new(details.owner.to_string()))
+            .on_hover_text(format!("Group ID {}", details.group));
+        ui.add_sized([65.0, height], egui::Label::new(format!("{:04o}", details.mode)));
+        ui.add_sized([55.0, height], egui::Label::new(details.links.to_string()));
+        ui.add_sized([90.0, height], egui::Label::new(details.storage.label()));
+    } else {
+        for width in [75.0, 65.0, 55.0, 90.0] {
+            ui.add_sized([width, height], egui::Label::new("—"));
+        }
+    }
+}
+
+fn click_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+        _ => None,
+    }).unwrap_or(input.modifiers)
 }
 
 fn show_read_errors(ui: &mut egui::Ui, count: u64) -> std::io::Result<()> {
@@ -1047,10 +1274,19 @@ fn fmt_age(mtime: i64) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(job) = &self.file_job && ctx.input(|input| input.viewport().close_requested()) {
+            self.close_after_file_job = true;
+            job.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         match self.screen {
             Screen::Start => self.start_screen(ctx),
             Screen::Scanning { .. } => self.scanning_screen(ctx),
             Screen::Main => self.main_screen(ctx),
+        }
+        if self.close_after_file_job && self.file_job.is_none() {
+            self.close_after_file_job = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -1059,6 +1295,20 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn uses_click_modifiers_even_if_released_in_the_same_frame() {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            modifiers: egui::Modifiers::NONE,
+            events: vec![egui::Event::PointerButton {
+                pos: egui::Pos2::ZERO, button: egui::PointerButton::Primary, pressed: false,
+                modifiers: egui::Modifiers { command: true, ..egui::Modifiers::NONE },
+            }],
+            ..egui::RawInput::default()
+        };
+        let _ = context.run(input, |ctx| assert!(ctx.input(click_modifiers).command));
+    }
 
     #[test]
     fn rescans_restore_paths_and_kind_after_indices_change() {
@@ -1080,7 +1330,7 @@ mod tests {
         fs::write(root.join("large.bin"), vec![1; 16_384]).unwrap();
         app.set_tree(scan(&root));
         let tree = app.tree.as_ref().unwrap();
-        let updated_selected = app.selected.unwrap();
+        let updated_selected = app.selection.primary.unwrap();
         assert_ne!(original_selected, updated_selected);
         assert_eq!(tree.path(updated_selected), selected);
         assert_eq!(tree.path(app.zoom), folder);
@@ -1093,7 +1343,7 @@ mod tests {
         app.rescan = Some(Rescan { idx: app.zoom, path: folder.clone(), progress: Arc::default(), rx });
         app.poll_rescan(&egui::Context::default());
         let tree = app.tree.as_ref().unwrap();
-        assert_eq!(tree.path(app.selected.unwrap()), folder);
+        assert_eq!(tree.path(app.selection.primary.unwrap()), folder);
         assert!(app.kind_filter.is_none());
         fs::remove_dir_all(root).unwrap();
     }

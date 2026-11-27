@@ -6,6 +6,7 @@
 mod app;
 mod duplicates;
 mod export;
+mod file_actions;
 mod icon;
 mod kinds;
 mod platform;

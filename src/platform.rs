@@ -88,6 +88,87 @@ pub fn hard_link_id(_md: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Storage {
+    #[cfg(unix)]
+    Local,
+    #[cfg(target_os = "macos")]
+    Compressed,
+    #[cfg(unix)]
+    Sparse,
+    #[cfg(target_os = "macos")]
+    CloudOnly,
+    #[cfg(unix)]
+    Other,
+}
+
+impl Storage {
+    pub fn label(self) -> &'static str {
+        match self {
+            #[cfg(unix)]
+            Self::Local => "Local",
+            #[cfg(target_os = "macos")]
+            Self::Compressed => "Compressed",
+            #[cfg(unix)]
+            Self::Sparse => "Sparse",
+            #[cfg(target_os = "macos")]
+            Self::CloudOnly => "Cloud only",
+            #[cfg(unix)]
+            Self::Other => "—",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EntryDetails {
+    pub identity: (u64, u64),
+    pub owner: u32,
+    pub group: u32,
+    pub links: u32,
+    pub mode: u16,
+    pub storage: Storage,
+}
+
+#[cfg(unix)]
+pub fn entry_details(metadata: &Metadata) -> Option<EntryDetails> {
+    Some(EntryDetails {
+        identity: (metadata.dev(), metadata.ino()),
+        owner: metadata.uid(),
+        group: metadata.gid(),
+        links: u32::try_from(metadata.nlink()).unwrap_or(u32::MAX),
+        mode: (metadata.mode() & 0o7777) as u16,
+        storage: storage(metadata),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn entry_details(_metadata: &Metadata) -> Option<EntryDetails> {
+    None
+}
+
+#[cfg(unix)]
+fn storage(metadata: &Metadata) -> Storage {
+    if !metadata.is_file() {
+        return Storage::Other;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const SF_DATALESS: u32 = 0x4000_0000;
+        let flags = std::os::macos::fs::MetadataExt::st_flags(metadata);
+        if flags & SF_DATALESS != 0 {
+            return Storage::CloudOnly;
+        }
+        if flags & libc::UF_COMPRESSED != 0 {
+            return Storage::Compressed;
+        }
+    }
+    if disk_size(metadata) < metadata.len() {
+        Storage::Sparse
+    } else {
+        Storage::Local
+    }
+}
+
 /// Modification time in seconds since the Unix epoch.
 pub fn mtime(md: &Metadata) -> i64 {
     md.modified()
@@ -122,6 +203,17 @@ pub fn reveal(path: &Path) {
         if let (false, Some(parent)) = (ok, path.parent()) {
             let _ = Command::new("xdg-open").arg(parent).spawn();
         }
+    }
+}
+
+pub fn reveal_many(paths: &[std::path::PathBuf]) {
+    #[cfg(target_os = "macos")]
+    for group in paths.chunks(128) {
+        let _ = Command::new("/usr/bin/open").arg("-R").args(group).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    for path in paths {
+        reveal(path);
     }
 }
 
