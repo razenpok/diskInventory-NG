@@ -97,7 +97,7 @@ pub fn render(size: usize) -> Vec<u8> {
 
     // Cushion texture for the block tops.
     const TEX: usize = 512;
-    let (tex, layout) = treemap::render(&tree, 0, TEX, TEX, SizeMetric::Allocated);
+    let (tex, layout) = treemap::render(&tree, 0, TEX, TEX, SizeMetric::Allocated, None);
 
     // Isometric projection of the unit square, with room for the extrusion.
     let s = big as f32 * 0.36;

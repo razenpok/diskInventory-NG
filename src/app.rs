@@ -41,6 +41,7 @@ struct TreemapCache {
     size: [usize; 2],
     root: usize,
     generation: u64,
+    focused_kind: Option<u32>,
 }
 
 struct ListCache {
@@ -88,6 +89,8 @@ pub struct App {
     zoom: usize,
     selection: Selection,
     hovered: Option<usize>,
+    /// The folder-tree row under the pointer, highlighted in the treemap.
+    tree_hovered: Option<usize>,
     expanded: HashSet<usize>,
     scroll_to_selection: bool,
     treemap: Option<TreemapCache>,
@@ -122,6 +125,7 @@ impl App {
             zoom: 0,
             selection: Selection::default(),
             hovered: None,
+            tree_hovered: None,
             expanded: HashSet::new(),
             scroll_to_selection: false,
             treemap: None,
@@ -209,6 +213,7 @@ impl App {
         tree.replace_subtree(idx, sub, self.size_metric);
         self.restore_view(view);
         self.hovered = None;
+        self.tree_hovered = None;
         self.generation += 1;
     }
 
@@ -222,6 +227,7 @@ impl App {
         self.tree = Some(tree);
         self.restore_view(view);
         self.hovered = None;
+        self.tree_hovered = None;
         self.generation += 1;
         self.treemap = None;
         self.list = None;
@@ -403,6 +409,7 @@ impl App {
                 }
                 self.restore_view(view);
                 self.hovered = None;
+                self.tree_hovered = None;
                 self.generation += 1;
             }
             FileAction::Move(_) => {
@@ -710,10 +717,11 @@ impl App {
         let mut zoom_to = None;
         let mut secondary = None;
         let mut action = None;
+        let mut row_hovered = None;
         area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for &(idx, depth) in &rows[range] {
                 let n = &tree.nodes[idx];
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
                     ui.add_space(depth as f32 * 14.0);
                     if n.is_dir && !n.children.is_empty() {
                         let icon = if self.expanded.contains(&idx) { "⏷" } else { "⏵" };
@@ -724,7 +732,7 @@ impl App {
                         ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     }
                     let color = match n.kind {
-                        NO_KIND => Color32::from_rgb(110, 150, 220),
+                        NO_KIND => rgb(crate::kinds::FOLDER),
                         k => rgb(tree.kinds[k as usize].color),
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -760,8 +768,12 @@ impl App {
                     }
                     ui.add(egui::ProgressBar::new(pct).desired_width(50.0).desired_height(8.0));
                 });
+                if row.response.contains_pointer() {
+                    row_hovered = Some(idx);
+                }
             }
         });
+        self.tree_hovered = row_hovered;
         if let Some(t) = toggled
             && !self.expanded.remove(&t) {
                 self.expanded.insert(t);
@@ -813,11 +825,18 @@ impl App {
                     ui.strong("Files");
                     ui.end_row();
                     for (k, kind) in crate::kinds::sorted(&tree.kinds, self.size_metric) {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                        let focused = self.kind_filter == Some(k as u32);
+                        let (r, response) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::click());
                         ui.painter().rect_filled(r, 2.0, rgb(kind.color));
-                        let highlighted = selected_kind == Some(k as u32) || self.kind_filter == Some(k as u32);
+                        if focused {
+                            ui.painter().rect_stroke(r.expand(2.0), 3.0, Stroke::new(1.0, Color32::WHITE));
+                        }
+                        if response.on_hover_text(if focused { "Clear treemap highlight" } else { "Highlight this file kind in the treemap" }).clicked() {
+                            pick = Some((k as u32, false));
+                        }
+                        let highlighted = selected_kind == Some(k as u32) || focused;
                         if ui.selectable_label(highlighted, &kind.name).clicked() {
-                            pick = Some(k as u32);
+                            pick = Some((k as u32, true));
                         }
                         ui.label(fmt_size(kind.sizes.get(self.size_metric)));
                         ui.label(kind.count.to_string());
@@ -825,12 +844,14 @@ impl App {
                     }
                 });
             });
-        if let Some(k) = pick {
+        if let Some((k, open_browse)) = pick {
             self.kind_filter = if self.kind_filter == Some(k) { None } else { Some(k) };
-            if self.browse_mode == BrowseMode::Folders {
-                self.browse_mode = BrowseMode::Files;
+            if open_browse {
+                if self.browse_mode == BrowseMode::Folders {
+                    self.browse_mode = BrowseMode::Files;
+                }
+                self.show_list = true;
             }
-            self.show_list = true;
         }
 
         if self.show_inspector {
@@ -901,9 +922,10 @@ impl App {
         let stale = self
             .treemap
             .as_ref()
-            .is_none_or(|c| c.size != size || c.root != self.zoom || c.generation != self.generation);
+            .is_none_or(|c| c.size != size || c.root != self.zoom || c.generation != self.generation
+                || c.focused_kind != self.kind_filter);
         if stale {
-            let (img, layout) = treemap::render(tree, self.zoom, size[0], size[1], self.size_metric);
+            let (img, layout) = treemap::render(tree, self.zoom, size[0], size[1], self.size_metric, self.kind_filter);
             let image = ColorImage::from_rgba_unmultiplied(size, &img.rgba);
             match &mut self.treemap {
                 Some(c) if c.size == size => {
@@ -917,6 +939,7 @@ impl App {
                         size,
                         root: self.zoom,
                         generation: self.generation,
+                        focused_kind: self.kind_filter,
                     })
                 }
             }
@@ -924,6 +947,7 @@ impl App {
             c.size = size;
             c.root = self.zoom;
             c.generation = self.generation;
+            c.focused_kind = self.kind_filter;
         }
         let cache = self.treemap.as_ref().unwrap();
 
@@ -936,10 +960,11 @@ impl App {
             Color32::WHITE,
         );
 
+        let pixel_scale = Vec2::new(rect.width() / size[0] as f32, rect.height() / size[1] as f32);
         let to_screen = |r: treemap::Rect| {
             egui::Rect::from_min_max(
-                rect.min + Vec2::new(r[0], r[1]) / ppp,
-                rect.min + Vec2::new(r[2], r[3]) / ppp,
+                rect.min + Vec2::new(r[0], r[1]) * pixel_scale,
+                rect.min + Vec2::new(r[2], r[3]) * pixel_scale,
             )
         };
 
@@ -959,13 +984,53 @@ impl App {
         }
 
         self.hovered = resp.hover_pos().and_then(|p| {
-            let v = (p - rect.min) * ppp;
+            let offset = p - rect.min;
+            let v = Vec2::new(offset.x / pixel_scale.x, offset.y / pixel_scale.y);
             cache.layout.hit(v.x, v.y)
         });
+        // Outline the item under the pointer, here or in the folder tree.
+        // Hovering a tile also dims everything outside its folder, so the
+        // tiles that belong together read as one group. Items too small to
+        // draw stand in with their closest visible ancestor.
+        let visible = |mut idx: usize| loop {
+            if cache.layout.rects.contains_key(&idx) {
+                break Some(idx);
+            }
+            idx = tree.nodes[idx].parent()?;
+        };
+        if let Some(item) = self.hovered.or(self.tree_hovered).and_then(visible).filter(|&i| i != self.zoom) {
+            if self.hovered.is_some()
+                && let Some(f) = tree.nodes[item].parent().filter(|&p| p != self.zoom)
+                && let Some(&r) = cache.layout.rects.get(&f)
+            {
+                let r = to_screen(r);
+                let shade = Color32::from_black_alpha(110);
+                for outside in [
+                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, r.min.y)),
+                    egui::Rect::from_min_max(egui::pos2(rect.min.x, r.max.y), rect.max),
+                    egui::Rect::from_min_max(egui::pos2(rect.min.x, r.min.y), egui::pos2(r.min.x, r.max.y)),
+                    egui::Rect::from_min_max(egui::pos2(r.max.x, r.min.y), egui::pos2(rect.max.x, r.max.y)),
+                ] {
+                    painter.rect_filled(outside, 0.0, shade);
+                }
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE));
+            }
+            if self.selection.primary != Some(item) {
+                let r = to_screen(cache.layout.rects[&item]);
+                if r.width().min(r.height()) >= 4.0 {
+                    painter.rect_stroke(r, 0.0, Stroke::new(2.0, Color32::BLACK));
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE));
+                }
+            }
+        }
         if let Some(h) = self.hovered {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(tree.nodes[h].name.to_string_lossy());
                 ui.label(format!("{} — {}", fmt_size(tree.nodes[h].sizes.get(self.size_metric)), tree.kind_name(h)));
+                if let Some(f) = tree.nodes[h].parent().filter(|&p| p != self.zoom) {
+                    let n = &tree.nodes[f];
+                    ui.weak(format!("in {} — {}", n.name.to_string_lossy(), fmt_size(n.sizes.get(self.size_metric))));
+                }
             });
         }
 

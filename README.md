@@ -31,7 +31,7 @@ downloads, caches and VM images jump right out.
 
 ## ✨ Features
 
-- **Cushion treemap** — squarified layout with 3D cushion shading
+- **Cushion treemap** — aligned-row layout with 3D cushion shading
   (the [KDirStat](https://kdirstat.sourceforge.net/) algorithm), so nested folders stay readable.
 - **Three synchronized views** — folder hierarchy, treemap and file-kind
   statistics. Select a file anywhere and the other views follow.
@@ -131,7 +131,7 @@ cargo run --release -- --scan-only ~/Library
 | File | Purpose |
 |------|---------|
 | [`src/scan.rs`](src/scan.rs) | Parallel directory walk (rayon), flattened into an arena tree with per-kind statistics |
-| [`src/treemap.rs`](src/treemap.rs) | Squarified layout and cushion shading, rendered to a texture |
+| [`src/treemap.rs`](src/treemap.rs) | Aligned-row layout and cushion shading, rendered to a texture |
 | [`src/app.rs`](src/app.rs) | The [egui](https://github.com/emilk/egui) user interface |
 | [`src/icon.rs`](src/icon.rs) | Procedural isometric treemap app icon |
 | [`src/volumes.rs`](src/volumes.rs) | Mounted volume discovery |

@@ -30,6 +30,23 @@ fn main() -> eframe::Result<()> {
             }
             return Ok(());
         }
+        Some("--render") => {
+            let usage = "--render <path> <out.png> [width] [height]";
+            let path = std::path::PathBuf::from(args.get(1).expect(usage));
+            let out = std::path::PathBuf::from(args.get(2).expect(usage));
+            let dimension = |i: usize, default| args.get(i).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(default);
+            let (width, height) = (dimension(3, 1600), dimension(4, 1000));
+            let mut tree = scan::scan(&path, &scan::Progress::default()).expect("scan cancelled");
+            tree.sort_by_size(scan::SizeMetric::Allocated);
+            let (image, _) = treemap::render(&tree, 0, width, height, scan::SizeMetric::Allocated, None);
+            let file = std::io::BufWriter::new(std::fs::File::create(&out).expect("could not create output"));
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).expect("could not write PNG");
+            println!("{} files rendered to {}", tree.nodes[0].files, out.display());
+            return Ok(());
+        }
         Some("--write-icon") => {
             let path = std::path::PathBuf::from(args.get(1).expect("--write-icon <path.png|path.ico> [size]"));
             if path.extension().is_some_and(|e| e == "ico") {
