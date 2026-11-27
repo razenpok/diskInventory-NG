@@ -27,6 +27,7 @@ fn sample_tree() -> Tree {
         children: Vec::new(),
         sizes: Sizes { allocated: size, logical: size },
         is_dir,
+        is_regular: !is_dir,
         read_error: false,
         kind,
         files: 0,

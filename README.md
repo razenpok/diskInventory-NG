@@ -46,6 +46,8 @@ downloads, caches and VM images jump right out.
   `AND`/`OR`/`NOT`, regular expressions such as `re:"^report"`, and filters such as
   `path:"Project Files"`, `size:>=100MiB`, `allocated:>1GiB`, and `modified:>=2026-01-01`.
 - **Inspector** — size, share of the total, file count, kind and age of the selection.
+- **Duplicate finder** — group nonempty files by size, verify contents with SHA-256,
+  estimate potential on-disk savings, and export verified groups to CSV.
 - **Zoom** into any folder (double-click or <kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↓</kbd>) and back out (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↑</kbd>).
 - **Act on it** — show in Finder / Explorer / your file manager (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>R</kbd>), Open, or Move to Trash (Recycle Bin on Windows);
   the view updates instantly without a rescan.

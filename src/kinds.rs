@@ -1,10 +1,8 @@
 //! Colors for file kinds. Like Disk Inventory X / WinDirStat, the biggest
 //! kinds get distinct colors and everything else is drawn in grey.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::scan::{KindStat, SizeMetric};
 
@@ -41,32 +39,8 @@ pub fn sorted(stats: &[KindStat], metric: SizeMetric) -> Vec<(usize, &KindStat)>
     kinds
 }
 
-/// Write in the destination directory so an interrupted export leaves any
-/// previous report intact and a finished report can replace it atomically.
 pub fn export_csv(path: &Path, stats: &[KindStat], metric: SizeMetric) -> io::Result<()> {
-    static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
-    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let (temporary, file) = loop {
-        let id = NEXT_EXPORT.fetch_add(1, Ordering::Relaxed);
-        let temporary = directory.join(format!(".disk-inventory-ng-{}-{id}.csv.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temporary) {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = (|| {
-        let mut writer = BufWriter::new(file);
-        write_csv(&mut writer, stats, metric)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    crate::export::write_atomic(path, |writer| write_csv(writer, stats, metric))
 }
 
 fn write_csv(mut writer: impl Write, stats: &[KindStat], metric: SizeMetric) -> io::Result<()> {

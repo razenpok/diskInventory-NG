@@ -96,6 +96,8 @@ pub struct App {
     list: Option<ListCache>,
     show_list: bool,
     show_inspector: bool,
+    show_duplicates: bool,
+    duplicates: crate::duplicates::Finder,
     confirm_trash: Option<usize>,
     error: Option<String>,
     volumes: Vec<Volume>,
@@ -124,6 +126,8 @@ impl App {
             list: None,
             show_list: false,
             show_inspector: true,
+            show_duplicates: false,
+            duplicates: crate::duplicates::Finder::default(),
             confirm_trash: None,
             error: None,
             volumes: volumes::list(),
@@ -137,6 +141,7 @@ impl App {
     }
 
     fn start_scan(&mut self, path: PathBuf) {
+        self.duplicates = crate::duplicates::Finder::default();
         self.confirm_trash = None;
         if let Some(rescan) = self.rescan.take() {
             rescan.progress.cancel.store(true, Ordering::Relaxed);
@@ -430,6 +435,13 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| self.treemap_view(ui));
+        self.duplicates.update(self.generation);
+        if self.show_duplicates
+            && let Some(tree) = &self.tree
+            && let Some(idx) = self.duplicates.ui(ctx, tree, &mut self.show_duplicates)
+        {
+            self.select(idx);
+        }
         self.dialogs(ctx);
     }
 
@@ -498,6 +510,7 @@ impl App {
                     })
                     .response.on_hover_text("Size used to sort files and draw the treemap");
                 ui.toggle_value(&mut self.show_list, "Browse");
+                ui.toggle_value(&mut self.show_duplicates, "Duplicates");
                 ui.toggle_value(&mut self.show_inspector, "Inspector");
             });
         });

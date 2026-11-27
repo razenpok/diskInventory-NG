@@ -70,6 +70,7 @@ pub struct Node {
     /// Sizes in bytes (recursive for directories).
     pub sizes: Sizes,
     pub is_dir: bool,
+    pub is_regular: bool,
     pub read_error: bool,
     pub kind: u32,
     /// Number of files contained (1 for a file).
@@ -132,6 +133,10 @@ impl Tree {
 
     pub fn entry_sizes(&self, idx: usize) -> Sizes {
         self.hard_links.get(&idx).map_or(self.nodes[idx].sizes, |link| link.sizes)
+    }
+
+    pub fn hard_link_id(&self, idx: usize) -> Option<(u64, u64)> {
+        self.hard_links.get(&idx).map(|link| link.id)
     }
 
     pub fn find_path(&self, path: &Path) -> Option<usize> {
@@ -340,7 +345,7 @@ pub struct Progress {
 /// Result of scanning one directory entry, before it is flattened into the
 /// arena. Built in parallel, one task per directory.
 enum Entry {
-    File { name: OsString, sizes: Sizes, mtime: i64, link: Option<FileId> },
+    File { name: OsString, sizes: Sizes, mtime: i64, link: Option<FileId>, regular: bool },
     Dir { name: OsString, mtime: i64, contents: Directory },
 }
 
@@ -401,7 +406,7 @@ impl Walker<'_> {
                 if link.is_none_or(|id| self.seen_inodes.lock().unwrap().insert(id)) {
                     bytes += sizes.allocated;
                 }
-                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md), link });
+                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md), link, regular: md.is_file() });
             }
         }
         self.progress.files.fetch_add(count, Ordering::Relaxed);
@@ -447,6 +452,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
         children: Vec::new(),
         sizes: Sizes::default(),
         is_dir: true,
+        is_regular: false,
         read_error: contents.read_error,
         kind: NO_KIND,
         files: 0,
@@ -478,7 +484,7 @@ impl Scanner {
         for entry in entries {
             let child = self.nodes.len();
             match entry {
-                Entry::File { name, mut sizes, mtime, link } => {
+                Entry::File { name, mut sizes, mtime, link, regular } => {
                     if let Some(id) = link {
                         self.hard_links.insert(child, HardLink { id, sizes });
                         if !self.credited_links.insert(id) {
@@ -495,6 +501,7 @@ impl Scanner {
                         children: Vec::new(),
                         sizes,
                         is_dir: false,
+                        is_regular: regular,
                         read_error: false,
                         kind,
                         files: 1,
@@ -508,6 +515,7 @@ impl Scanner {
                         children: Vec::new(),
                         sizes: Sizes::default(),
                         is_dir: true,
+                        is_regular: false,
                         read_error: contents.read_error,
                         kind: NO_KIND,
                         files: 0,
