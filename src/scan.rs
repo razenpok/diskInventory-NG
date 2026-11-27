@@ -1079,7 +1079,7 @@ mod tests {
         assert!(tree.nodes[sparse].sizes.allocated < byte_length);
         tree.sort_by_size(SizeMetric::Logical);
         assert_eq!(tree.children(0).next().unwrap(), sparse);
-        assert!(crate::treemap::render(&tree, 0, 100, 100, SizeMetric::Logical, None).1.rects.contains_key(&sparse));
+        assert!(crate::treemap::render(&tree, 0, 100, 100, SizeMetric::Logical, None).1.contains(sparse));
         fs::remove_dir_all(root).unwrap();
     }
 }

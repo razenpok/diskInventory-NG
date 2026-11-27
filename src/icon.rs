@@ -88,9 +88,8 @@ pub fn render(size: usize) -> Vec<u8> {
 
     // Leaves as boxes, back to front.
     let mut blocks: Vec<([f32; 4], usize)> = layout
-        .leaves
-        .iter()
-        .map(|&(r, i)| (r.map(|v| v / TEX as f32), i))
+        .leaves()
+        .map(|(r, i)| (r.map(|v| v / TEX as f32), i))
         .collect();
     blocks.sort_by(|a, b| (a.0[2] + a.0[3]).total_cmp(&(b.0[2] + b.0[3])));
 

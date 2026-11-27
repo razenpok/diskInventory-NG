@@ -20,18 +20,38 @@ const BACKGROUND: [u8; 4] = [24, 29, 37, 255];
 
 type PixelBounds = [usize; 4];
 
+/// Whole-pixel rectangle, `[x0, y0, x1, y1]`. Treemap images are far
+/// smaller than 65,536 pixels a side.
+type Packed = [u16; 4];
+
+/// Where each drawn node landed. A large scan can draw hundreds of
+/// thousands of tiles, so rectangles are kept as whole pixels and node ids
+/// as `u32`.
 pub struct Layout {
-    pub rects: HashMap<usize, Rect>,
+    rects: HashMap<u32, Packed>,
     /// Painted leaf rectangles, for hit-testing.
-    pub leaves: Vec<(Rect, usize)>,
+    leaves: Vec<(Packed, u32)>,
+}
+
+fn unpack(r: Packed) -> Rect {
+    r.map(f32::from)
 }
 
 impl Layout {
+    pub fn rect(&self, idx: usize) -> Option<Rect> {
+        self.rects.get(&(idx as u32)).copied().map(unpack)
+    }
+
+    pub fn contains(&self, idx: usize) -> bool {
+        self.rects.contains_key(&(idx as u32))
+    }
+
+    pub fn leaves(&self) -> impl Iterator<Item = (Rect, usize)> + '_ {
+        self.leaves.iter().map(|&(r, idx)| (unpack(r), idx as usize))
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.leaves
-            .iter()
-            .find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
-            .map(|&(_, i)| i)
+        self.leaves().find(|(r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|(_, i)| i)
     }
 }
 
@@ -46,6 +66,7 @@ pub struct Image {
 pub fn render(
     tree: &Tree, root: usize, width: usize, height: usize, metric: SizeMetric, focused_kind: Option<u32>,
 ) -> (Image, Layout) {
+    assert!(width <= usize::from(u16::MAX) && height <= usize::from(u16::MAX), "treemap too large");
     let mut r = Renderer {
         tree,
         metric,
@@ -81,7 +102,8 @@ impl Renderer<'_> {
             return;
         }
         let pixel_rect = pixels.map(|edge| edge as f32);
-        self.layout.rects.insert(idx, pixel_rect);
+        let packed = pixels.map(|edge| edge as u16);
+        self.layout.rects.insert(idx as u32, packed);
 
         // Every level, files included, adds its own ridge, so a folder reads
         // as one cushion and each file as a bump on it.
@@ -109,7 +131,7 @@ impl Renderer<'_> {
                 color = [value, value + 3, value + 8];
             }
             self.paint(pixels, &s, color);
-            self.layout.leaves.push((pixel_rect, idx));
+            self.layout.leaves.push((packed, idx as u32));
             return;
         }
 
@@ -233,7 +255,7 @@ mod tests {
         assert!(dimmed[2].abs_diff(dimmed[0]) < 12);
         assert_eq!(layout.hit(29.9, 15.0), Some(1));
         assert_eq!(layout.hit(30.0, 15.0), Some(2));
-        assert_eq!(layout.leaves, focused_layout.leaves);
+        assert!(layout.leaves().eq(focused_layout.leaves()));
     }
 
     #[test]

@@ -971,7 +971,7 @@ impl App {
         // Outline the selection (or its closest visible ancestor).
         if let Some(mut s) = self.selection.primary {
             loop {
-                if let Some(&r) = cache.layout.rects.get(&s) {
+                if let Some(r) = cache.layout.rect(s) {
                     painter.rect_stroke(to_screen(r).shrink(1.0), 0.0, Stroke::new(2.0_f32, Color32::WHITE));
                     painter.rect_stroke(to_screen(r), 0.0, Stroke::new(1.0_f32, Color32::BLACK));
                     break;
@@ -993,7 +993,7 @@ impl App {
         // tiles that belong together read as one group. Items too small to
         // draw stand in with their closest visible ancestor.
         let visible = |mut idx: usize| loop {
-            if cache.layout.rects.contains_key(&idx) {
+            if cache.layout.contains(idx) {
                 break Some(idx);
             }
             idx = tree.nodes[idx].parent()?;
@@ -1001,7 +1001,7 @@ impl App {
         if let Some(item) = self.hovered.or(self.tree_hovered).and_then(visible).filter(|&i| i != self.zoom) {
             if self.hovered.is_some()
                 && let Some(f) = tree.nodes[item].parent().filter(|&p| p != self.zoom)
-                && let Some(&r) = cache.layout.rects.get(&f)
+                && let Some(r) = cache.layout.rect(f)
             {
                 let r = to_screen(r);
                 let shade = Color32::from_black_alpha(110);
@@ -1016,7 +1016,7 @@ impl App {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE));
             }
             if self.selection.primary != Some(item) {
-                let r = to_screen(cache.layout.rects[&item]);
+                let r = to_screen(cache.layout.rect(item).expect("visible item has a rectangle"));
                 if r.width().min(r.height()) >= 4.0 {
                     painter.rect_stroke(r, 0.0, Stroke::new(2.0, Color32::BLACK));
                     painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE));
