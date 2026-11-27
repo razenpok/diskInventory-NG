@@ -91,7 +91,6 @@ pub struct Node {
     links: u32,
     /// Modification time, seconds since the Unix epoch, or 0 if unknown.
     mtime: u32,
-    name_len: u16,
     mode: u16,
     owner: u16,
     flags: u8,
@@ -113,7 +112,6 @@ impl Default for Node {
             files: 0,
             links: 0,
             mtime: 0,
-            name_len: 0,
             mode: 0,
             owner: NO_OWNER,
             flags: 0,
@@ -187,6 +185,8 @@ fn child_links(nodes: &[Node], parent: usize) -> Vec<u32> {
 /// What a scan learns about one entry, before it is packed into a [`Node`].
 struct Entry {
     name: OsString,
+    /// Hashed by the worker that read the entry, outside the scan lock.
+    name_hash: u64,
     sizes: Sizes,
     is_dir: bool,
     is_regular: bool,
@@ -195,43 +195,222 @@ struct Entry {
 }
 
 /// File names, stored back to back so millions of short names don't each
-/// need their own allocation.
+/// need their own allocation. Each name is a LEB128 length followed by its
+/// bytes, so a node needs only the starting offset.
 #[derive(Default)]
 struct Names {
     bytes: Vec<u8>,
-    /// Bytes no longer referenced by any node, reclaimed by `compact`.
+    /// Bytes no longer referenced by any node, reclaimed by `compact`. Names
+    /// can be shared, so this may overcount; compacting resets it.
     garbage: usize,
+    /// Lets repeats like `index.js` share one copy. Kept only while a buffer
+    /// is being built.
+    index: Option<NameIndex>,
+}
+
+/// Open-addressing set of name offsets: 4 bytes a slot, at most half full.
+#[derive(Default)]
+struct NameIndex {
+    slots: Slots,
+    len: usize,
+}
+
+/// The index's slot array. On Unix it is mapped straight from the system,
+/// so it is returned the moment the index is dropped: macOS keeps freed
+/// large heap blocks dirty in its allocator cache, which would leave the
+/// index's memory charged to the app after every scan.
+#[cfg(unix)]
+struct Slots {
+    ptr: std::ptr::NonNull<u32>,
+    len: usize,
+}
+
+#[cfg(unix)]
+impl Slots {
+    fn new(len: usize) -> Self {
+        let bytes = len * std::mem::size_of::<u32>();
+        // SAFETY: an anonymous private mapping with no address hint.
+        let ptr = unsafe {
+            libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
+        };
+        assert!(ptr != libc::MAP_FAILED, "out of memory for the name index");
+        let mut slots = Self { ptr: std::ptr::NonNull::new(ptr.cast()).expect("mmap returned null"), len };
+        slots.fill(EMPTY_SLOT);
+        slots
+    }
+}
+
+#[cfg(unix)]
+impl Default for Slots {
+    fn default() -> Self {
+        Self { ptr: std::ptr::NonNull::dangling(), len: 0 }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Slots {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: the mapping was created by `new` with this length.
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len * std::mem::size_of::<u32>()) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::ops::Deref for Slots {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        // SAFETY: `ptr` points to `len` initialised u32s owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl std::ops::DerefMut for Slots {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        // SAFETY: as in `deref`, and `&mut self` makes the access unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+// SAFETY: `Slots` owns its mapping exclusively, like a `Vec<u32>`.
+#[cfg(unix)]
+unsafe impl Send for Slots {}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+struct Slots(Vec<u32>);
+
+#[cfg(not(unix))]
+impl Slots {
+    fn new(len: usize) -> Self {
+        Self(vec![EMPTY_SLOT; len])
+    }
+}
+
+#[cfg(not(unix))]
+impl std::ops::Deref for Slots {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+#[cfg(not(unix))]
+impl std::ops::DerefMut for Slots {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        &mut self.0
+    }
+}
+
+const EMPTY_SLOT: u32 = u32::MAX;
+
+fn name_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// The name stored at `start`, and the bytes it takes including its length.
+fn stored_name(buffer: &[u8], start: u32) -> (&[u8], usize) {
+    let (mut len, mut at, mut shift) = (0usize, start as usize, 0);
+    loop {
+        let byte = buffer[at];
+        len |= usize::from(byte & 0x7f) << shift;
+        at += 1;
+        shift += 7;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    (&buffer[at..at + len], at + len - start as usize)
+}
+
+fn store_name(buffer: &mut Vec<u8>, name: &[u8]) -> u32 {
+    let start = u32::try_from(buffer.len()).ok().filter(|&start| start != EMPTY_SLOT).expect("file names exceed 4 GiB");
+    let mut len = name.len();
+    while len >= 0x80 {
+        buffer.push(len as u8 | 0x80);
+        len >>= 7;
+    }
+    buffer.push(len as u8);
+    buffer.extend_from_slice(name);
+    start
 }
 
 impl Names {
-    fn push(&mut self, name: &OsStr) -> (u32, u16) {
+    fn indexed() -> Self {
+        Self { index: Some(NameIndex::default()), ..Self::default() }
+    }
+
+    fn push(&mut self, name: &OsStr) -> u32 {
         let bytes = name.as_encoded_bytes();
-        let start = u32::try_from(self.bytes.len()).expect("file names exceed 4 GiB");
-        let len = u16::try_from(bytes.len()).expect("file name longer than 64 KiB");
-        self.bytes.extend_from_slice(bytes);
-        (start, len)
+        self.intern(bytes, name_hash(bytes))
+    }
+
+    /// Returns where `name` is stored, reusing an earlier copy while the
+    /// buffer is indexed.
+    fn intern(&mut self, name: &[u8], hash: u64) -> u32 {
+        let Some(index) = &mut self.index else { return store_name(&mut self.bytes, name) };
+        if index.len * 2 >= index.slots.len() {
+            index.grow(&self.bytes);
+        }
+        let mask = index.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        while index.slots[slot] != EMPTY_SLOT {
+            if stored_name(&self.bytes, index.slots[slot]).0 == name {
+                return index.slots[slot];
+            }
+            slot = (slot + 1) & mask;
+        }
+        let start = store_name(&mut self.bytes, name);
+        index.slots[slot] = start;
+        index.len += 1;
+        start
     }
 
     fn get(&self, node: &Node) -> &OsStr {
-        let bytes = &self.bytes[node.name as usize..node.name as usize + usize::from(node.name_len)];
+        let bytes = stored_name(&self.bytes, node.name).0;
         // SAFETY: every name is a complete `as_encoded_bytes` copy of an
         // `OsStr` made on this platform, and is only ever moved whole.
         unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
     }
 
-    /// Drops unreferenced bytes once they make up half of the buffer.
+    /// Bytes a node's name takes, for garbage accounting.
+    fn stored_len(&self, node: &Node) -> usize {
+        stored_name(&self.bytes, node.name).1
+    }
+
+    /// Drops unreferenced bytes once they make up half of the buffer, and
+    /// shares repeated names again.
     fn compact(&mut self, nodes: &mut [Node]) {
         if self.garbage <= self.bytes.len() / 2 {
             return;
         }
-        let mut bytes = Vec::with_capacity(self.bytes.len() - self.garbage);
+        let mut fresh = Names::indexed();
         for node in nodes {
-            let start = node.name as usize;
-            node.name = bytes.len() as u32;
-            bytes.extend_from_slice(&self.bytes[start..start + usize::from(node.name_len)]);
+            let name = stored_name(&self.bytes, node.name).0;
+            node.name = fresh.intern(name, name_hash(name));
         }
-        self.bytes = bytes;
+        self.bytes = fresh.bytes;
         self.garbage = 0;
+    }
+}
+
+impl NameIndex {
+    fn grow(&mut self, buffer: &[u8]) {
+        let capacity = (self.slots.len() * 2).max(1024);
+        let mut slots = Slots::new(capacity);
+        for &start in self.slots.iter().filter(|&&start| start != EMPTY_SLOT) {
+            let mut slot = name_hash(stored_name(buffer, start).0) as usize & (capacity - 1);
+            while slots[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & (capacity - 1);
+            }
+            slots[slot] = start;
+        }
+        self.slots = slots;
     }
 }
 
@@ -303,7 +482,8 @@ impl Tree {
     /// folder.
     pub(crate) fn synthetic(kinds: Vec<KindStat>) -> Self {
         let mut tree = Self::empty(kinds);
-        tree.nodes.push(Node { flags: IS_DIR, kind: NO_KIND, ..Node::default() });
+        let name = tree.names.push(OsStr::new(""));
+        tree.nodes.push(Node { name, flags: IS_DIR, kind: NO_KIND, ..Node::default() });
         tree
     }
 
@@ -312,12 +492,11 @@ impl Tree {
     /// every folder above it.
     pub(crate) fn push_child(&mut self, parent: usize, name: &str, sizes: Sizes, kind: u32) -> usize {
         let idx = self.nodes.len();
-        let (name, name_len) = self.names.push(OsStr::new(name));
+        let name = self.names.push(OsStr::new(name));
         let is_dir = kind == NO_KIND;
         self.nodes.push(Node {
             sizes,
             name,
-            name_len,
             parent: link_id(parent),
             kind,
             files: u32::from(!is_dir),
@@ -472,8 +651,8 @@ impl Tree {
         let mut removed_links = false;
         while let Some(i) = stack.pop() {
             stack.extend(self.children(i));
+            self.names.garbage += self.names.stored_len(&self.nodes[i]);
             let n = std::mem::take(&mut self.nodes[i]);
-            self.names.garbage += usize::from(n.name_len);
             self.unreadable_dirs -= u64::from(n.read_error());
             if n.kind != NO_KIND {
                 let k = &mut self.kinds[n.kind as usize];
@@ -575,7 +754,7 @@ impl Tree {
         // full path) is not used: the folder keeps its own.
         let name_offset = u32::try_from(self.names.bytes.len()).expect("file names exceed 4 GiB");
         self.names.bytes.extend_from_slice(&sub.names.bytes);
-        self.names.garbage += sub.names.garbage + usize::from(sub.nodes[0].name_len);
+        self.names.garbage += sub.names.garbage + sub.names.stored_len(&sub.nodes[0]);
 
         // Reuse slots freed by earlier scans and removals. Index zero in the
         // incoming tree maps to the existing directory in this tree.
@@ -728,8 +907,10 @@ impl Walker<'_> {
             } else {
                 Sizes { allocated: platform::disk_size(&metadata), logical: metadata.len() }
             };
+            let name = entry.file_name();
             let entry = Entry {
-                name: entry.file_name(),
+                name_hash: name_hash(name.as_encoded_bytes()),
+                name,
                 sizes,
                 is_dir,
                 is_regular: metadata.is_file(),
@@ -799,9 +980,10 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
     let walk_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let metadata = fs::metadata(&walk_root).ok();
     let scope = platform::ScanScope::new(&walk_root, metadata.as_ref());
-    let mut scanner = Scanner::default();
+    let mut scanner = Scanner { names: Names::indexed(), ..Scanner::default() };
     scanner.add(None, &Entry {
         name: root.as_os_str().to_owned(),
+        name_hash: name_hash(root.as_os_str().as_encoded_bytes()),
         sizes: Sizes::default(),
         is_dir: true,
         is_regular: false,
@@ -823,11 +1005,10 @@ impl Scanner {
     fn add(&mut self, parent: Option<usize>, entry: &Entry) -> usize {
         let idx = self.nodes.len();
         link_id(idx);
-        let (name, name_len) = self.names.push(&entry.name);
+        let name = self.names.intern(entry.name.as_encoded_bytes(), entry.name_hash);
         let mut node = Node {
             sizes: entry.sizes,
             name,
-            name_len,
             parent: parent.map_or(NONE, link_id),
             kind: NO_KIND,
             files: u32::from(!entry.is_dir),
@@ -885,6 +1066,11 @@ impl Scanner {
     }
 
     fn finish(mut self) -> Tree {
+        // The name index is only needed while names arrive. The buffer keeps
+        // its spare capacity: those pages were never touched, while
+        // shrinking could copy the whole buffer.
+        self.names.index = None;
+
         // Every parent was inserted before its children. Walking backwards
         // gives each folder its full totals before adding them to its parent.
         for idx in (1..self.nodes.len()).rev() {
@@ -920,7 +1106,6 @@ impl Scanner {
             k.color = crate::kinds::color_for_rank(rank);
         }
 
-        self.names.bytes.shrink_to_fit();
         self.owners.index = HashMap::new();
         Tree {
             nodes: self.nodes,
@@ -1071,6 +1256,38 @@ mod tests {
         assert_eq!(tree.find_path(&folder), None);
         assert_eq!(tree.find_path(&unchanged), Some(kept_idx));
         assert!(tree.nodes.len() < original_slots);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_names_are_stored_once() {
+        let root = std::env::temp_dir().join(format!("dinv-names-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for package in 0..50 {
+            let folder = root.join(format!("pkg{package}"));
+            fs::create_dir_all(&folder).unwrap();
+            write(&folder.join("index.js"), package);
+            write(&folder.join("package.json"), 2 * package);
+        }
+        let mut tree = scan(&root, &Progress::default()).unwrap();
+        let spelled_out: usize = (1..tree.nodes.len()).map(|idx| tree.name(idx).len()).sum();
+        assert!(tree.names.bytes.len() < spelled_out / 2, "{} of {spelled_out}", tree.names.bytes.len());
+
+        let folder = root.join("pkg7");
+        let pkg7 = tree.find_path(&folder).unwrap();
+        for _ in 0..10 {
+            tree.replace_subtree(pkg7, scan(&folder, &Progress::default()).unwrap(), SizeMetric::Allocated);
+        }
+        let pkg3 = tree.find_path(&root.join("pkg3")).unwrap();
+        fs::remove_dir_all(root.join("pkg3")).unwrap();
+        tree.remove(pkg3, SizeMetric::Allocated);
+        tree.check_invariants(SizeMetric::Allocated);
+        for package in (0..50).filter(|&p| p != 3) {
+            for file in ["index.js", "package.json"] {
+                let path = root.join(format!("pkg{package}")).join(file);
+                assert_eq!(tree.path(tree.find_path(&path).unwrap()), path);
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
