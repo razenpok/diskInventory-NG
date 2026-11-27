@@ -1,7 +1,7 @@
 //! Procedurally drawn application icon: an isometric, extruded cushion
 //! treemap — a nod to the 3D treemap icon of Disk Inventory X.
 
-use crate::scan::{KindStat, Node, SizeMetric, Sizes, Tree, NO_KIND};
+use crate::scan::{KindStat, SizeMetric, Sizes, Tree, NO_KIND};
 use crate::treemap;
 
 /// A small made-up directory tree: (folder, file sizes with kind).
@@ -21,36 +21,17 @@ fn sample_tree() -> Tree {
             color: crate::kinds::color_for_rank(k),
         })
         .collect();
-    let node = |parent, size, is_dir, kind| {
-        let mut node = Node::default();
-        if let Some(parent) = parent {
-            node.set_parent(parent);
-        }
-        node.sizes = Sizes { allocated: size, logical: size };
-        node.is_dir = is_dir;
-        node.is_regular = !is_dir;
-        node.kind = kind;
-        node
-    };
-    let mut nodes = vec![node(None, 0, true, NO_KIND)];
-    let mut folders = Vec::new();
+    let mut tree = Tree::synthetic(kinds);
     for files in SAMPLE {
-        let dir = nodes.len();
-        nodes.push(node(Some(0), 0, true, NO_KIND));
-        folders.push(dir);
-        let mut children = Vec::new();
+        let dir = tree.push_child(0, "", Sizes::default(), NO_KIND);
         for &(size, kind) in *files {
-            let f = nodes.len();
-            nodes.push(node(Some(dir), size, false, kind));
-            children.push(f);
-            nodes[dir].sizes += Sizes { allocated: size, logical: size };
+            let sizes = Sizes { allocated: size, logical: size };
+            tree.push_child(dir, "", sizes, kind);
+            tree.nodes[dir].sizes += sizes;
         }
-        nodes[dir].children = children.into_boxed_slice();
-        let sizes = nodes[dir].sizes;
-        nodes[0].sizes += sizes;
+        let sizes = tree.nodes[dir].sizes;
+        tree.nodes[0].sizes += sizes;
     }
-    nodes[0].children = folders.into_boxed_slice();
-    let mut tree = Tree::new(nodes, kinds, 0);
     tree.sort_by_size(SizeMetric::Allocated);
     tree
 }

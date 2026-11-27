@@ -127,7 +127,7 @@ impl Item {
         Self {
             idx,
             path,
-            expected_identity: tree.nodes[idx].details.map(|details| details.identity),
+            expected_identity: tree.details(idx).map(|details| details.identity),
         }
     }
 

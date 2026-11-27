@@ -57,8 +57,8 @@ pub fn browse(
     let query = Query::parse(query)?;
     let entries = tree.descendants(0).filter(|&idx| {
         let node = &tree.nodes[idx];
-        node.is_dir == (mode == BrowseMode::Folders)
-            && (node.is_dir || kind.is_none_or(|kind| node.kind == kind))
+        node.is_dir() == (mode == BrowseMode::Folders)
+            && (node.is_dir() || kind.is_none_or(|kind| node.kind == kind))
             && query.matches(tree, idx, &OnceCell::new())
     });
     let mut rows: Vec<Row> = if mode == BrowseMode::KindsByFolder {
@@ -78,7 +78,7 @@ pub fn browse(
             .map(|idx| Row {
                 idx,
                 sizes: tree.entry_sizes(idx),
-                files: tree.nodes[idx].files,
+                files: u64::from(tree.nodes[idx].files),
             })
             .collect()
     };
@@ -90,27 +90,24 @@ pub fn sort_rows(rows: &mut [Row], tree: &Tree, metric: SizeMetric, sort: SortBy
     rows.sort_unstable_by(|a, b| {
         let first = &tree.nodes[a.idx];
         let second = &tree.nodes[b.idx];
+        let (first_details, second_details) = (tree.details(a.idx), tree.details(b.idx));
         let order = match sort {
-            SortBy::Name => first.name.cmp(&second.name),
+            SortBy::Name => tree.name(a.idx).cmp(tree.name(b.idx)),
             SortBy::Size => b.sizes.get(metric).cmp(&a.sizes.get(metric)),
             SortBy::Files => b.files.cmp(&a.files),
-            SortBy::Modified => second.mtime.cmp(&first.mtime),
-            SortBy::Owner => first
-                .details
+            SortBy::Modified => second.mtime().cmp(&first.mtime()),
+            SortBy::Owner => first_details
                 .map(|details| details.owner)
-                .cmp(&second.details.map(|details| details.owner)),
-            SortBy::Permissions => first
-                .details
+                .cmp(&second_details.map(|details| details.owner)),
+            SortBy::Permissions => first_details
                 .map(|details| details.mode)
-                .cmp(&second.details.map(|details| details.mode)),
-            SortBy::HardLinks => second
-                .details
+                .cmp(&second_details.map(|details| details.mode)),
+            SortBy::HardLinks => second_details
                 .map(|details| details.links)
-                .cmp(&first.details.map(|details| details.links)),
-            SortBy::Storage => first
-                .details
+                .cmp(&first_details.map(|details| details.links)),
+            SortBy::Storage => first_details
                 .map(|details| details.storage)
-                .cmp(&second.details.map(|details| details.storage)),
+                .cmp(&second_details.map(|details| details.storage)),
         };
         let order = if reverse { order.reverse() } else { order };
         order.then_with(|| a.idx.cmp(&b.idx))
@@ -360,16 +357,16 @@ impl Query {
             Self::Or(terms) => terms.iter().any(|term| term.matches(tree, idx, path)),
             Self::Not(term) => !term.matches(tree, idx, path),
             Self::Text(field, pattern) => match field {
-                TextField::Name => pattern.matches(&node.name.to_string_lossy()),
+                TextField::Name => pattern.matches(&tree.name(idx).to_string_lossy()),
                 TextField::Path => pattern
                     .matches(path.get_or_init(|| tree.path(idx).to_string_lossy().into_owned())),
                 TextField::Kind => pattern.matches(tree.kind_name(idx)),
             },
             Self::Bytes(metric, op, size) => op.matches(tree.entry_sizes(idx).get(*metric), *size),
             Self::Modified(op, day) => {
-                node.mtime != 0 && op.matches(node.mtime.div_euclid(86_400), *day)
+                node.mtime() != 0 && op.matches(node.mtime().div_euclid(86_400), *day)
             }
-            Self::IsFolder(is_folder) => node.is_dir == *is_folder,
+            Self::IsFolder(is_folder) => node.is_dir() == *is_folder,
         }
     }
 }

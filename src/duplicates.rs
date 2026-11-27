@@ -284,7 +284,7 @@ fn candidates(tree: &Tree) -> Vec<Group> {
     let mut seen = HashSet::new();
     for idx in tree.descendants(0) {
         let length = tree.entry_sizes(idx).logical;
-        if tree.nodes[idx].is_regular
+        if tree.nodes[idx].is_regular()
             && length > 0
             && tree.hard_link_id(idx).is_none_or(|id| seen.insert(id))
         {

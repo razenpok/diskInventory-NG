@@ -180,7 +180,7 @@ impl App {
         if self.rescan.is_some() || self.file_job.is_some() {
             return;
         }
-        let idx = if tree.nodes[idx].is_dir { idx } else { tree.nodes[idx].parent().unwrap_or(0) };
+        let idx = if tree.nodes[idx].is_dir() { idx } else { tree.nodes[idx].parent().unwrap_or(0) };
         if idx == 0 {
             // The scan root itself: that is a full rescan.
             return self.start_scan(tree.path(0));
@@ -309,7 +309,7 @@ impl App {
             }
             target = p;
         }
-        if !tree.nodes[target].is_dir {
+        if !tree.nodes[target].is_dir() {
             target = tree.nodes[target].parent().unwrap_or(0);
         }
         self.zoom = target;
@@ -697,9 +697,9 @@ impl App {
         while let Some((idx, depth)) = stack.pop() {
             rows.push((idx, depth));
             if self.expanded.contains(&idx) {
-                for &c in tree.nodes[idx].children.iter().rev() {
-                    stack.push((c, depth + 1));
-                }
+                let first = stack.len();
+                stack.extend(tree.children(idx).map(|c| (c, depth + 1)));
+                stack[first..].reverse();
             }
         }
 
@@ -723,7 +723,7 @@ impl App {
                 let n = &tree.nodes[idx];
                 let row = ui.horizontal(|ui| {
                     ui.add_space(depth as f32 * 14.0);
-                    if n.is_dir && !n.children.is_empty() {
+                    if n.is_dir() && tree.has_children(idx) {
                         let icon = if self.expanded.contains(&idx) { "⏷" } else { "⏵" };
                         if ui.add(egui::Button::new(icon).frame(false).min_size(Vec2::new(16.0, 0.0))).clicked() {
                             toggled = Some(idx);
@@ -737,17 +737,17 @@ impl App {
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     ui.painter().rect_filled(r, 2.0, color);
-                    let resp = ui.selectable_label(self.selection.members.contains(&idx), n.name.to_string_lossy());
+                    let resp = ui.selectable_label(self.selection.members.contains(&idx), tree.name(idx).to_string_lossy());
                     if rescanning == Some(idx) {
                         ui.spinner();
                     }
-                    if n.read_error {
+                    if n.read_error() {
                         ui.label("Read error").on_hover_text("Some or all of this folder could not be scanned");
                     }
                     if resp.clicked() {
                         clicked = Some(idx);
                     }
-                    if resp.double_clicked() && n.is_dir {
+                    if resp.double_clicked() && n.is_dir() {
                         zoom_to = Some(idx);
                     }
                     if resp.secondary_clicked() {
@@ -872,7 +872,7 @@ impl App {
         let total = tree.nodes[0].sizes.get(self.size_metric).max(1);
         egui::Grid::new("inspector").num_columns(2).show(ui, |ui| {
             ui.label("Name");
-            ui.add(egui::Label::new(RichText::new(n.name.to_string_lossy()).strong()).truncate());
+            ui.add(egui::Label::new(RichText::new(tree.name(sel).to_string_lossy()).strong()).truncate());
             ui.end_row();
             ui.label("Where");
             let where_ = n.parent().map(|p| tree.path(p).display().to_string()).unwrap_or_default();
@@ -893,13 +893,13 @@ impl App {
                 share.on_hover_text("The scan counts these hard-linked bytes under another path");
             }
             ui.end_row();
-            if n.is_dir {
+            if n.is_dir() {
                 ui.label("Files");
                 ui.label(n.files.to_string());
                 ui.end_row();
             }
             ui.label("Modified");
-            ui.label(fmt_age(n.mtime));
+            ui.label(fmt_age(n.mtime()));
             ui.end_row();
         });
         ui.horizontal(|ui| {
@@ -1025,11 +1025,11 @@ impl App {
         }
         if let Some(h) = self.hovered {
             resp.clone().on_hover_ui_at_pointer(|ui| {
-                ui.strong(tree.nodes[h].name.to_string_lossy());
+                ui.strong(tree.name(h).to_string_lossy());
                 ui.label(format!("{} — {}", fmt_size(tree.nodes[h].sizes.get(self.size_metric)), tree.kind_name(h)));
                 if let Some(f) = tree.nodes[h].parent().filter(|&p| p != self.zoom) {
-                    let n = &tree.nodes[f];
-                    ui.weak(format!("in {} — {}", n.name.to_string_lossy(), fmt_size(n.sizes.get(self.size_metric))));
+                    let size = tree.nodes[f].sizes.get(self.size_metric);
+                    ui.weak(format!("in {} — {}", tree.name(f).to_string_lossy(), fmt_size(size)));
                 }
             });
         }
@@ -1143,7 +1143,7 @@ impl App {
                         let idx = row.idx;
                         let node = &tree.nodes[idx];
                         ui.horizontal(|ui| {
-                            let name = node.name.to_string_lossy();
+                            let name = tree.name(idx).to_string_lossy();
                             let response = ui.add_sized([190.0, row_h], egui::SelectableLabel::new(self.selection.members.contains(&idx), &*name))
                                 .on_hover_text(&*name);
                             if response.clicked() {
@@ -1159,9 +1159,9 @@ impl App {
                             });
                             ui.add_sized([112.0, row_h], egui::Label::new(fmt_size(row.sizes.get(self.size_metric))));
                             ui.add_sized([60.0, row_h], egui::Label::new(row.files.to_string()));
-                            ui.add_sized([112.0, row_h], egui::Label::new(fmt_age(node.mtime)));
+                            ui.add_sized([112.0, row_h], egui::Label::new(fmt_age(node.mtime())));
                             if self.browse_details {
-                                metadata_cells(ui, row_h, node.details);
+                                metadata_cells(ui, row_h, tree.details(idx));
                             }
                             let parent = tree.path(node.parent().unwrap_or(0));
                             ui.add(egui::Label::new(parent.to_string_lossy()).truncate())

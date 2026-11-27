@@ -91,10 +91,10 @@ impl Renderer<'_> {
         let s = [a, b, c, d];
 
         let n = &self.tree.nodes[idx];
-        let children: Vec<(usize, u64)> = n
-            .children
-            .iter()
-            .map(|&c| (c, self.tree.nodes[c].sizes.get(self.metric)))
+        let children: Vec<(usize, u64)> = self
+            .tree
+            .children(idx)
+            .map(|c| (c, self.tree.nodes[c].sizes.get(self.metric)))
             .filter(|&(_, size)| size > 0)
             .collect();
 
@@ -204,24 +204,16 @@ fn add_ridge(x1: f32, x2: f32, h: f32, s1: &mut f32, s2: &mut f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::{KindStat, Node, Sizes};
+    use crate::scan::{KindStat, Sizes};
 
     #[test]
     fn cushions_separate_same_kind_files_and_focus_preserves_hit_targets() {
         let sizes = Sizes { allocated: 1, logical: 1 };
-        let mut root = Node::default();
-        root.children = Box::new([1, 2, 3]);
-        root.is_dir = true;
-        root.kind = NO_KIND;
-        let file = |kind| {
-            let mut node = Node::default();
-            node.kind = kind;
-            node.sizes = sizes;
-            node.set_parent(0);
-            node
-        };
         let stat = |rank| KindStat { name: String::new(), color: kinds::color_for_rank(rank), count: 1, sizes };
-        let tree = Tree::new(vec![root, file(0), file(0), file(1)], vec![stat(0), stat(1)], 0);
+        let mut tree = Tree::synthetic(vec![stat(0), stat(1)]);
+        for (name, kind) in [("a", 0), ("b", 0), ("c", 1)] {
+            tree.push_child(0, name, sizes, kind);
+        }
         let (image, layout) = render(&tree, 0, 90, 30, SizeMetric::Allocated, None);
         let (focused, focused_layout) = render(&tree, 0, 90, 30, SizeMetric::Allocated, Some(0));
         let pixel = |image: &Image, x: usize, y: usize| {
