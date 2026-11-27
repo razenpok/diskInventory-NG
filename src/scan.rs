@@ -65,58 +65,67 @@ impl SubAssign for Sizes {
 
 /// Marks a missing parent, child or sibling link.
 const NONE: u32 = u32::MAX;
-/// Marks a node without owner, permission and identity details.
-const NO_OWNER: u16 = u16::MAX;
-const IS_DIR: u8 = 1;
-const IS_REGULAR: u8 = 2;
-const READ_ERROR: u8 = 4;
 
-/// One file or folder. A scan holds millions of these, so each is kept to
-/// 64 bytes: names live in the tree's shared name buffer, children are
-/// linked through `first_child` and `next_sibling`, and the few distinct
-/// (device, owner, group) triples are stored once per tree.
+// `Node::meta` packs, from the lowest bit: permission bits (12), owner
+// index (10), storage code (3), allocated-size code (2) and five flags.
+const MODE_MASK: u32 = 0o7777;
+const OWNER_SHIFT: u32 = 12;
+const OWNER_MASK: u32 = 0x3ff;
+const STORAGE_SHIFT: u32 = 22;
+const STORAGE_MASK: u32 = 0x7;
+const ALLOC_SHIFT: u32 = 25;
+const ALLOC_MASK: u32 = 0x3;
+const IS_DIR: u32 = 1 << 27;
+const IS_REGULAR: u32 = 1 << 28;
+const READ_ERROR: u32 = 1 << 29;
+const HAS_DETAILS: u32 = 1 << 30;
+const HARD_LINK: u32 = 1 << 31;
+
+// How a file's allocated size follows from its logical size.
+/// Rounded up to whole 4 KiB blocks, as for most files on APFS and ext4.
+const ALLOC_BLOCKS: u32 = 0;
+/// Nothing allocated: symlinks, tiny compressed files, cloud-only files.
+const ALLOC_ZERO: u32 = 1;
+/// Same as the logical size, where the platform reports no block count.
+const ALLOC_LOGICAL: u32 = 2;
+/// Anything else, kept in `Exceptions::allocated`.
+const ALLOC_OTHER: u32 = 3;
+const BLOCK: u64 = 4096;
+
+/// A logical size too large for `Node::size`, kept in `Exceptions::logical`.
+const BIG: u32 = u32::MAX;
+/// An inode too far from its folder's, kept in `Exceptions::ino`.
+const FAR_INO: u32 = i32::MIN as u32;
+
+/// One file or folder. A scan holds millions of these, so each is packed
+/// into 32 bytes and every value stays exact:
+/// - names live in the tree's shared name buffer;
+/// - folder-only data (totals, inode, first child) lives in a [`Folder`];
+/// - a file's allocated size is usually derived from its logical size;
+/// - a file's inode is stored relative to its folder's;
+/// - hard-linked files share one [`LinkGroup`] per inode;
+/// - the rare values that don't fit go to small side tables.
 #[derive(Clone)]
 pub struct Node {
-    /// Sizes in bytes (recursive for directories).
-    sizes: Sizes,
-    ino: u64,
-    name: u32,
     parent: u32,
-    /// Children are sorted by size (largest first) once the scan is finished.
-    first_child: u32,
     next_sibling: u32,
-    kind: u32,
-    /// Number of files contained (1 for a file).
-    files: u32,
-    links: u32,
+    name: u32,
+    /// Folder: index of its [`Folder`]. File: logical size, or `BIG`.
+    size: u32,
     /// Modification time, seconds since the Unix epoch, or 0 if unknown.
     mtime: u32,
-    mode: u16,
-    owner: u16,
-    flags: u8,
-    storage: Option<platform::Storage>,
+    /// Folder: hard-link count. Hard-linked file: index of its
+    /// [`LinkGroup`]. Other file: inode minus its folder's, or `FAR_INO`.
+    link: u32,
+    kind: u32,
+    meta: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Node>() <= 64);
+const _: () = assert!(std::mem::size_of::<Node>() == 32);
 
 impl Default for Node {
     fn default() -> Self {
-        Self {
-            sizes: Sizes::default(),
-            ino: 0,
-            name: 0,
-            parent: NONE,
-            first_child: NONE,
-            next_sibling: NONE,
-            kind: 0,
-            files: 0,
-            links: 0,
-            mtime: 0,
-            mode: 0,
-            owner: NO_OWNER,
-            flags: 0,
-            storage: None,
-        }
+        Self { parent: NONE, next_sibling: NONE, name: 0, size: 0, mtime: 0, link: 0, kind: 0, meta: 0 }
     }
 }
 
@@ -126,15 +135,15 @@ impl Node {
     }
 
     pub fn is_dir(&self) -> bool {
-        self.flags & IS_DIR != 0
+        self.meta & IS_DIR != 0
     }
 
     pub fn is_regular(&self) -> bool {
-        self.flags & IS_REGULAR != 0
+        self.meta & IS_REGULAR != 0
     }
 
     pub fn read_error(&self) -> bool {
-        self.flags & READ_ERROR != 0
+        self.meta & READ_ERROR != 0
     }
 
     /// The node's file kind, or [`NO_KIND`] for a folder.
@@ -147,11 +156,74 @@ impl Node {
     }
 
     fn set_read_error(&mut self, read_error: bool) {
-        self.flags = self.flags & !READ_ERROR | if read_error { READ_ERROR } else { 0 };
+        self.meta = self.meta & !READ_ERROR | if read_error { READ_ERROR } else { 0 };
     }
 
-    fn has_children(&self) -> bool {
-        self.first_child != NONE
+    fn is_linked(&self) -> bool {
+        self.meta & HARD_LINK != 0
+    }
+
+    fn owner(&self) -> usize {
+        ((self.meta >> OWNER_SHIFT) & OWNER_MASK) as usize
+    }
+
+    fn alloc_code(&self) -> u32 {
+        (self.meta >> ALLOC_SHIFT) & ALLOC_MASK
+    }
+}
+
+/// What only folders need. About one entry in six is a folder.
+#[derive(Clone, Copy)]
+struct Folder {
+    /// Credited totals of everything inside.
+    sizes: Sizes,
+    ino: u64,
+    files: u32,
+    /// Children are sorted by size (largest first) once the scan is finished.
+    first_child: u32,
+}
+
+impl Default for Folder {
+    fn default() -> Self {
+        Self { sizes: Sizes::default(), ino: 0, files: 0, first_child: NONE }
+    }
+}
+
+/// One inode with several paths in the scan. Only one path, `credited`,
+/// counts its bytes, so totals don't count the same data twice.
+#[derive(Clone, Copy, Default)]
+struct LinkGroup {
+    id: FileId,
+    /// The file's own sizes.
+    sizes: Sizes,
+    /// What the folders above `credited` currently count for it.
+    charged: Sizes,
+    /// The path counting the bytes, or `NONE`.
+    credited: u32,
+    links: u32,
+    /// Paths to this inode in the scan.
+    paths: u32,
+}
+
+/// Values that don't fit a node, keyed by node index.
+#[derive(Default)]
+struct Exceptions {
+    logical: HashMap<u32, u64>,
+    allocated: HashMap<u32, u64>,
+    ino: HashMap<u32, u64>,
+}
+
+impl Exceptions {
+    fn remove(&mut self, idx: u32) {
+        self.logical.remove(&idx);
+        self.allocated.remove(&idx);
+        self.ino.remove(&idx);
+    }
+
+    fn absorb(&mut self, other: Exceptions, slot: impl Fn(u32) -> u32) {
+        self.logical.extend(other.logical.into_iter().map(|(idx, v)| (slot(idx), v)));
+        self.allocated.extend(other.allocated.into_iter().map(|(idx, v)| (slot(idx), v)));
+        self.ino.extend(other.ino.into_iter().map(|(idx, v)| (slot(idx), v)));
     }
 }
 
@@ -159,27 +231,6 @@ impl Node {
 /// nodes, far more than any file system.
 fn link_id(idx: usize) -> u32 {
     u32::try_from(idx).ok().filter(|&id| id != NONE).expect("more than four billion files and folders")
-}
-
-/// Makes `children` the child list of `parent`, in that order.
-fn link_children(nodes: &mut [Node], parent: usize, children: &[u32]) {
-    nodes[parent].first_child = children.first().copied().unwrap_or(NONE);
-    for pair in children.windows(2) {
-        nodes[pair[0] as usize].next_sibling = pair[1];
-    }
-    if let Some(&last) = children.last() {
-        nodes[last as usize].next_sibling = NONE;
-    }
-}
-
-fn child_links(nodes: &[Node], parent: usize) -> Vec<u32> {
-    let mut children = Vec::new();
-    let mut next = nodes[parent].first_child;
-    while next != NONE {
-        children.push(next);
-        next = nodes[next as usize].next_sibling;
-    }
-    children
 }
 
 /// What a scan learns about one entry, before it is packed into a [`Node`].
@@ -418,23 +469,20 @@ impl NameIndex {
 #[derive(Default)]
 struct Owners {
     list: Vec<(u64, u32, u32)>,
-    index: HashMap<(u64, u32, u32), u16>,
+    index: HashMap<(u64, u32, u32), u32>,
 }
 
 impl Owners {
-    /// More than 65,535 distinct triples is not a real file system; past
-    /// that, entries are shown without owner details.
-    fn intern(&mut self, owner: (u64, u32, u32)) -> u16 {
+    /// A node has room for 1,024 distinct triples, far more than a real
+    /// disk has; past that, entries are shown without owner details.
+    fn intern(&mut self, owner: (u64, u32, u32)) -> Option<u32> {
         if let Some(&id) = self.index.get(&owner) {
-            return id;
+            return Some(id);
         }
-        let Ok(id) = u16::try_from(self.list.len()) else { return NO_OWNER };
-        if id == NO_OWNER {
-            return NO_OWNER;
-        }
+        let id = u32::try_from(self.list.len()).ok().filter(|&id| id <= OWNER_MASK)?;
         self.list.push(owner);
         self.index.insert(owner, id);
-        id
+        Some(id)
     }
 }
 
@@ -448,32 +496,34 @@ pub struct KindStat {
 pub struct Tree {
     /// `nodes[0]` is the root; its name holds the full scanned path.
     pub nodes: Vec<Node>,
+    folders: Vec<Folder>,
+    free_folders: Vec<u32>,
     names: Names,
     owners: Owners,
     /// Sorted by total size, largest first.
     pub kinds: Vec<KindStat>,
     pub unreadable_dirs: u64,
-    hard_links: HashMap<usize, HardLink>,
+    links: Vec<LinkGroup>,
+    free_links: Vec<u32>,
+    exceptions: Exceptions,
     free_nodes: Vec<usize>,
 }
 
 type FileId = (u64, u64);
 
-#[derive(Clone, Copy)]
-struct HardLink {
-    id: FileId,
-    sizes: Sizes,
-}
-
 impl Tree {
     fn empty(kinds: Vec<KindStat>) -> Self {
         Self {
             nodes: Vec::new(),
+            folders: Vec::new(),
+            free_folders: Vec::new(),
             names: Names::default(),
             owners: Owners::default(),
             kinds,
             unreadable_dirs: 0,
-            hard_links: HashMap::new(),
+            links: Vec::new(),
+            free_links: Vec::new(),
+            exceptions: Exceptions::default(),
             free_nodes: Vec::new(),
         }
     }
@@ -483,7 +533,8 @@ impl Tree {
     pub(crate) fn synthetic(kinds: Vec<KindStat>) -> Self {
         let mut tree = Self::empty(kinds);
         let name = tree.names.push(OsStr::new(""));
-        tree.nodes.push(Node { name, flags: IS_DIR, kind: NO_KIND, ..Node::default() });
+        let folder = tree.new_folder(Folder::default());
+        tree.nodes.push(Node { name, size: folder, kind: NO_KIND, meta: IS_DIR, ..Node::default() });
         tree
     }
 
@@ -494,26 +545,101 @@ impl Tree {
         let idx = self.nodes.len();
         let name = self.names.push(OsStr::new(name));
         let is_dir = kind == NO_KIND;
-        self.nodes.push(Node {
-            sizes,
-            name,
-            parent: link_id(parent),
-            kind,
-            files: u32::from(!is_dir),
-            flags: if is_dir { IS_DIR } else { IS_REGULAR },
-            ..Node::default()
-        });
-        let mut children = child_links(&self.nodes, parent);
+        let mut node = Node { name, parent: link_id(parent), kind, meta: if is_dir { IS_DIR } else { IS_REGULAR }, ..Node::default() };
+        if is_dir {
+            node.size = self.new_folder(Folder::default());
+            self.nodes.push(node);
+        } else {
+            self.nodes.push(node);
+            self.set_file_sizes(idx, sizes);
+        }
+        let mut children = self.child_links(parent);
         children.push(link_id(idx));
-        link_children(&mut self.nodes, parent, &children);
-        let files = u32::from(!is_dir);
-        let mut folder = Some(parent);
+        self.link_children(parent, &children);
+        let (sizes, files) = (self.sizes(idx), self.files(idx));
+        self.add_to_folders(Some(parent), sizes, files, true);
+        idx
+    }
+
+    fn new_folder(&mut self, folder: Folder) -> u32 {
+        if let Some(slot) = self.free_folders.pop() {
+            self.folders[slot as usize] = folder;
+            return slot;
+        }
+        self.folders.push(folder);
+        u32::try_from(self.folders.len() - 1).expect("more than four billion folders")
+    }
+
+    fn folder(&self, idx: usize) -> &Folder {
+        &self.folders[self.nodes[idx].size as usize]
+    }
+
+    fn folder_mut(&mut self, idx: usize) -> &mut Folder {
+        &mut self.folders[self.nodes[idx].size as usize]
+    }
+
+    fn is_live(&self, idx: usize) -> bool {
+        idx == 0 || self.nodes[idx].parent != NONE
+    }
+
+    /// Stores a file's sizes, deriving the allocated size where possible.
+    fn set_file_sizes(&mut self, idx: usize, sizes: Sizes) {
+        let key = link_id(idx);
+        let logical = sizes.logical;
+        let size = match u32::try_from(logical) {
+            Ok(size) if size != BIG => size,
+            _ => {
+                self.exceptions.logical.insert(key, logical);
+                BIG
+            }
+        };
+        let code = if sizes.allocated == logical.next_multiple_of(BLOCK) {
+            ALLOC_BLOCKS
+        } else if sizes.allocated == 0 {
+            ALLOC_ZERO
+        } else if sizes.allocated == logical {
+            ALLOC_LOGICAL
+        } else {
+            self.exceptions.allocated.insert(key, sizes.allocated);
+            ALLOC_OTHER
+        };
+        let node = &mut self.nodes[idx];
+        node.size = size;
+        node.meta = node.meta & !(ALLOC_MASK << ALLOC_SHIFT) | code << ALLOC_SHIFT;
+    }
+
+    /// A file's own sizes, whether or not this path counts them.
+    fn file_sizes(&self, idx: usize) -> Sizes {
+        let node = &self.nodes[idx];
+        if node.is_linked() {
+            return self.links[node.link as usize].sizes;
+        }
+        let key = idx as u32;
+        let logical = if node.size == BIG { self.exceptions.logical[&key] } else { u64::from(node.size) };
+        let allocated = match node.alloc_code() {
+            ALLOC_BLOCKS => logical.next_multiple_of(BLOCK),
+            ALLOC_ZERO => 0,
+            ALLOC_LOGICAL => logical,
+            _ => self.exceptions.allocated[&key],
+        };
+        Sizes { allocated, logical }
+    }
+
+    /// Adds `sizes` and `files` to `folder` and every folder above it, and
+    /// subtracts them when `add` is false.
+    fn add_to_folders(&mut self, mut folder: Option<usize>, sizes: Sizes, files: u64, add: bool) {
+        let files = u32::try_from(files).expect("more than four billion files");
         while let Some(f) = folder {
-            self.nodes[f].sizes += sizes;
-            self.nodes[f].files += files;
+            let record = self.folder_mut(f);
+            if add {
+                record.sizes += sizes;
+                record.files += files;
+            } else {
+                record.sizes -= sizes;
+                record.files -= files;
+            }
             folder = self.nodes[f].parent();
         }
-        idx
     }
 
     pub fn name(&self, idx: usize) -> &OsStr {
@@ -521,7 +647,7 @@ impl Tree {
     }
 
     pub fn children(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut next = self.nodes[idx].first_child;
+        let mut next = if self.nodes[idx].is_dir() { self.folder(idx).first_child } else { NONE };
         std::iter::from_fn(move || {
             let child = (next != NONE).then_some(next as usize)?;
             next = self.nodes[child].next_sibling;
@@ -529,10 +655,33 @@ impl Tree {
         })
     }
 
+    fn child_links(&self, parent: usize) -> Vec<u32> {
+        self.children(parent).map(|child| child as u32).collect()
+    }
+
+    /// Makes `children` the child list of `parent`, in that order.
+    fn link_children(&mut self, parent: usize, children: &[u32]) {
+        self.folder_mut(parent).first_child = children.first().copied().unwrap_or(NONE);
+        for pair in children.windows(2) {
+            self.nodes[pair[0] as usize].next_sibling = pair[1];
+        }
+        if let Some(&last) = children.last() {
+            self.nodes[last as usize].next_sibling = NONE;
+        }
+    }
+
     /// Credited sizes: recursive for folders, and zero for all but one path
     /// of a hard-linked file.
     pub fn sizes(&self, idx: usize) -> Sizes {
-        self.nodes[idx].sizes
+        let node = &self.nodes[idx];
+        if node.is_dir() {
+            self.folder(idx).sizes
+        } else if node.is_linked() {
+            let group = &self.links[node.link as usize];
+            if group.credited == idx as u32 { group.charged } else { Sizes::default() }
+        } else {
+            self.file_sizes(idx)
+        }
     }
 
     pub fn size(&self, idx: usize, metric: SizeMetric) -> u64 {
@@ -541,7 +690,7 @@ impl Tree {
 
     /// Number of files contained, 1 for a file.
     pub fn files(&self, idx: usize) -> u64 {
-        u64::from(self.nodes[idx].files)
+        if self.nodes[idx].is_dir() { u64::from(self.folder(idx).files) } else { 1 }
     }
 
     pub fn kind(&self, idx: usize) -> u32 {
@@ -549,19 +698,43 @@ impl Tree {
     }
 
     pub fn has_children(&self, idx: usize) -> bool {
-        self.nodes[idx].has_children()
+        self.nodes[idx].is_dir() && self.folder(idx).first_child != NONE
+    }
+
+    fn ino(&self, idx: usize) -> u64 {
+        let node = &self.nodes[idx];
+        if node.is_dir() {
+            self.folder(idx).ino
+        } else if node.is_linked() {
+            self.links[node.link as usize].id.1
+        } else if node.link == FAR_INO {
+            self.exceptions.ino[&(idx as u32)]
+        } else {
+            let folder = node.parent().map_or(0, |parent| self.folder(parent).ino);
+            folder.wrapping_add_signed(i64::from(node.link as i32))
+        }
     }
 
     pub fn details(&self, idx: usize) -> Option<platform::EntryDetails> {
-        let n = &self.nodes[idx];
-        let &(dev, owner, group) = self.owners.list.get(usize::from(n.owner))?;
+        let node = &self.nodes[idx];
+        if node.meta & HAS_DETAILS == 0 {
+            return None;
+        }
+        let (dev, owner, group) = self.owners.list[node.owner()];
+        let links = if node.is_dir() {
+            node.link
+        } else if node.is_linked() {
+            self.links[node.link as usize].links
+        } else {
+            1
+        };
         Some(platform::EntryDetails {
-            identity: (dev, n.ino),
+            identity: (dev, self.ino(idx)),
             owner,
             group,
-            links: n.links,
-            mode: n.mode,
-            storage: n.storage?,
+            links,
+            mode: (node.meta & MODE_MASK) as u16,
+            storage: platform::Storage::from_code((node.meta >> STORAGE_SHIFT) & STORAGE_MASK)?,
         })
     }
 
@@ -589,12 +762,15 @@ impl Tree {
         .skip(1)
     }
 
+    /// Sizes of the entry itself: a hard-linked file's full sizes even on
+    /// the paths that don't count them.
     pub fn entry_sizes(&self, idx: usize) -> Sizes {
-        self.hard_links.get(&idx).map_or(self.nodes[idx].sizes, |link| link.sizes)
+        if self.nodes[idx].is_dir() { self.folder(idx).sizes } else { self.file_sizes(idx) }
     }
 
     pub fn hard_link_id(&self, idx: usize) -> Option<(u64, u64)> {
-        self.hard_links.get(&idx).map(|link| link.id)
+        let node = &self.nodes[idx];
+        node.is_linked().then(|| self.links[node.link as usize].id)
     }
 
     pub fn find_path(&self, path: &Path) -> Option<usize> {
@@ -627,17 +803,16 @@ impl Tree {
     /// and kind statistics.
     pub fn remove(&mut self, idx: usize, metric: SizeMetric) {
         let Some(parent) = self.nodes[idx].parent() else { return };
-        let (sizes, files) = (self.nodes[idx].sizes, self.nodes[idx].files);
-        let mut siblings = child_links(&self.nodes, parent);
+        let (sizes, files) = (self.sizes(idx), self.files(idx));
+        let mut siblings = self.child_links(parent);
         siblings.retain(|&child| child as usize != idx);
-        link_children(&mut self.nodes, parent, &siblings);
+        self.link_children(parent, &siblings);
         let removed_links = self.retire_nodes(vec![idx]);
 
+        self.add_to_folders(Some(parent), sizes, files, false);
         let mut p = Some(parent);
         while let Some(i) = p {
-            self.nodes[i].sizes -= sizes;
-            self.nodes[i].files -= files;
-            sort_children(&mut self.nodes, i, metric);
+            self.sort_children(i, metric);
             p = self.nodes[i].parent();
         }
         if removed_links {
@@ -647,18 +822,36 @@ impl Tree {
         self.names.compact(&mut self.nodes);
     }
 
+    /// Frees a subtree's slots. Kind statistics lose its files; folder
+    /// totals are left to the caller.
     fn retire_nodes(&mut self, mut stack: Vec<usize>) -> bool {
         let mut removed_links = false;
         while let Some(i) = stack.pop() {
             stack.extend(self.children(i));
             self.names.garbage += self.names.stored_len(&self.nodes[i]);
-            let n = std::mem::take(&mut self.nodes[i]);
-            self.unreadable_dirs -= u64::from(n.read_error());
-            if n.kind != NO_KIND {
-                let k = &mut self.kinds[n.kind as usize];
-                k.sizes -= n.sizes;
-                k.count -= 1;
-                removed_links |= self.hard_links.remove(&i).is_some();
+            let sizes = self.sizes(i);
+            let node = std::mem::take(&mut self.nodes[i]);
+            self.unreadable_dirs -= u64::from(node.read_error());
+            if node.is_dir() {
+                self.folders[node.size as usize] = Folder::default();
+                self.free_folders.push(node.size);
+            } else {
+                let kind = &mut self.kinds[node.kind as usize];
+                kind.sizes -= sizes;
+                kind.count -= 1;
+                if node.is_linked() {
+                    removed_links = true;
+                    let group = &mut self.links[node.link as usize];
+                    group.paths -= 1;
+                    if group.credited == i as u32 {
+                        group.credited = NONE;
+                    }
+                    if group.paths == 0 {
+                        *group = LinkGroup { credited: NONE, ..LinkGroup::default() };
+                        self.free_links.push(node.link);
+                    }
+                }
+                self.exceptions.remove(i as u32);
             }
             self.free_nodes.push(i);
         }
@@ -678,52 +871,73 @@ impl Tree {
         }
     }
 
-    // Keep one accounting entry per inode. Moving the charge to another path
-    // also updates the totals for that path's folders and extension.
+    // Keep one accounting entry per inode: the lowest-indexed path counts
+    // the file's current sizes. Moving the charge also updates the totals
+    // for both paths' folders and the file's kind.
     fn rebalance_hard_links(&mut self, metric: SizeMetric) {
-        let mut owners = HashMap::<FileId, usize>::new();
-        for (&idx, link) in &self.hard_links {
-            let owner = owners.entry(link.id).or_insert(idx);
-            *owner = (*owner).min(idx);
+        let mut lowest = vec![NONE; self.links.len()];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.is_linked() && (idx == 0 || node.parent != NONE) {
+                let slot = &mut lowest[node.link as usize];
+                *slot = (*slot).min(idx as u32);
+            }
         }
-
         let mut changed_folders = HashSet::new();
-        for (&idx, link) in &self.hard_links {
-            let credited = if owners[&link.id] == idx { link.sizes } else { Sizes::default() };
-            let node = &mut self.nodes[idx];
-            let previous = node.sizes;
-            if credited == previous {
+        for (g, &target) in lowest.iter().enumerate() {
+            let group = self.links[g];
+            if group.paths == 0 || (group.credited == target && group.charged == group.sizes) {
                 continue;
             }
-            node.sizes = credited;
-            let kind = &mut self.kinds[node.kind as usize];
-            kind.sizes -= previous;
-            kind.sizes += credited;
-            let mut parent = node.parent();
-            while let Some(idx) = parent {
-                let folder = &mut self.nodes[idx];
-                folder.sizes -= previous;
-                folder.sizes += credited;
-                changed_folders.insert(idx);
-                parent = folder.parent();
+            if group.credited != NONE {
+                let old = group.credited as usize;
+                self.kinds[self.nodes[old].kind as usize].sizes -= group.charged;
+                self.add_to_folders(self.nodes[old].parent(), group.charged, 0, false);
+                changed_folders.extend(self.ancestors(old));
+            }
+            self.links[g].credited = target;
+            self.links[g].charged = group.sizes;
+            if target != NONE {
+                let new = target as usize;
+                self.kinds[self.nodes[new].kind as usize].sizes += group.sizes;
+                self.add_to_folders(self.nodes[new].parent(), group.sizes, 0, true);
+                changed_folders.extend(self.ancestors(new));
             }
         }
         for idx in changed_folders {
-            sort_children(&mut self.nodes, idx, metric);
+            self.sort_children(idx, metric);
         }
+    }
+
+    fn ancestors(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.nodes[idx].parent(), |&i| self.nodes[i].parent())
     }
 
     pub fn sort_by_size(&mut self, metric: SizeMetric) {
         for idx in 0..self.nodes.len() {
-            sort_children(&mut self.nodes, idx, metric);
+            self.sort_children(idx, metric);
         }
+    }
+
+    fn sort_children(&mut self, idx: usize, metric: SizeMetric) {
+        if !self.nodes[idx].is_dir() || !self.is_live(idx) {
+            return;
+        }
+        let first = self.folder(idx).first_child;
+        if first == NONE || self.nodes[first as usize].next_sibling == NONE {
+            return;
+        }
+        // Read each size once; the sort is stable, so ties keep their order.
+        let mut keyed: Vec<(u64, u32)> = self.children(idx).map(|child| (self.size(child, metric), child as u32)).collect();
+        keyed.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
+        let children: Vec<u32> = keyed.into_iter().map(|(_, child)| child).collect();
+        self.link_children(idx, &children);
     }
 
     /// Updates a directory, retaining the indices of the nodes outside it.
     pub fn replace_subtree(&mut self, idx: usize, sub: Tree, metric: SizeMetric) {
         debug_assert!(sub.free_nodes.is_empty(), "replacement tree must come from a fresh scan");
         let children: Vec<usize> = self.children(idx).collect();
-        self.nodes[idx].first_child = NONE;
+        self.folder_mut(idx).first_child = NONE;
         let removed_links = self.retire_nodes(children);
         self.unreadable_dirs -= u64::from(self.nodes[idx].read_error());
         self.unreadable_dirs += sub.unreadable_dirs;
@@ -747,8 +961,7 @@ impl Tree {
             ours.sizes += stat.sizes;
             ours.count += stat.count;
         }
-        let owner_remap: Vec<u16> = sub.owners.list.iter().map(|&owner| self.owners.intern(owner)).collect();
-        let owner = |id: u16| owner_remap.get(usize::from(id)).copied().unwrap_or(NO_OWNER);
+        let owner_remap: Vec<Option<u32>> = sub.owners.list.iter().map(|&owner| self.owners.intern(owner)).collect();
 
         // The incoming names go after ours. The incoming root's name (its
         // full path) is not used: the folder keeps its own.
@@ -758,7 +971,8 @@ impl Tree {
 
         // Reuse slots freed by earlier scans and removals. Index zero in the
         // incoming tree maps to the existing directory in this tree.
-        let (old_sizes, old_files) = (self.nodes[idx].sizes, self.nodes[idx].files);
+        let old_sizes = self.sizes(idx);
+        let old_files = self.files(idx);
         let descendants = sub.nodes.len() - 1;
         let reusable = self.free_nodes.len().min(descendants);
         let mut slots = Vec::with_capacity(sub.nodes.len());
@@ -768,73 +982,126 @@ impl Tree {
         slots.extend(append.clone().map(link_id));
         self.nodes.resize_with(append.end, Node::default);
         let slot = |link: u32| if link == NONE { NONE } else { slots[link as usize] };
+
+        // Folders: the incoming root's record becomes this folder's.
+        let mut folder_slots = vec![NONE; sub.folders.len()];
+        folder_slots[sub.nodes[0].size as usize] = self.nodes[idx].size;
+        for (f, folder) in sub.folders.iter().enumerate() {
+            if f as u32 == sub.nodes[0].size {
+                continue;
+            }
+            folder_slots[f] = self.new_folder(Folder { first_child: slot(folder.first_child), ..*folder });
+        }
+        let root_folder = sub.folders[sub.nodes[0].size as usize];
+        *self.folder_mut(idx) = Folder { first_child: slot(root_folder.first_child), ..root_folder };
+
+        // Hard links: an inode already linked from outside the folder keeps
+        // its group, which gains these paths.
+        let mut by_id: HashMap<FileId, u32> = HashMap::new();
+        if !sub.links.is_empty() {
+            by_id = self
+                .links
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| group.paths > 0)
+                .map(|(g, group)| (group.id, g as u32))
+                .collect();
+        }
+        let mut link_slots = vec![NONE; sub.links.len()];
+        let mut doubled = Vec::new();
+        for (g, group) in sub.links.iter().enumerate() {
+            let credited = slot(group.credited);
+            link_slots[g] = match by_id.get(&group.id) {
+                Some(&ours) => {
+                    let existing = &mut self.links[ours as usize];
+                    existing.sizes = group.sizes;
+                    existing.links = group.links;
+                    existing.paths += group.paths;
+                    if existing.credited == NONE {
+                        existing.credited = credited;
+                        existing.charged = group.charged;
+                    } else if credited != NONE {
+                        // Both trees counted this inode; undo the new count below.
+                        doubled.push((credited as usize, group.charged, remap[sub.nodes[group.credited as usize].kind as usize]));
+                    }
+                    ours
+                }
+                None => {
+                    let fresh = LinkGroup { credited, ..*group };
+                    if let Some(free) = self.free_links.pop() {
+                        self.links[free as usize] = fresh;
+                        free
+                    } else {
+                        self.links.push(fresh);
+                        (self.links.len() - 1) as u32
+                    }
+                }
+            };
+        }
+
         let mut nodes = sub.nodes.into_iter();
         let root = nodes.next().expect("scan always has a root");
         for (&target, mut n) in slots[1..].iter().zip(nodes) {
             n.parent = slot(n.parent);
-            n.first_child = slot(n.first_child);
             n.next_sibling = slot(n.next_sibling);
             n.name += name_offset;
-            n.owner = owner(n.owner);
-            if n.kind != NO_KIND {
+            if n.meta & HAS_DETAILS != 0 {
+                n.meta = match owner_remap[n.owner()] {
+                    Some(owner) => n.meta & !(OWNER_MASK << OWNER_SHIFT) | owner << OWNER_SHIFT,
+                    None => n.meta & !HAS_DETAILS,
+                };
+            }
+            if n.is_dir() {
+                n.size = folder_slots[n.size as usize];
+            } else {
                 n.kind = remap[n.kind as usize];
+                if n.is_linked() {
+                    n.link = link_slots[n.link as usize];
+                }
             }
             self.nodes[target as usize] = n;
         }
+        self.exceptions.absorb(sub.exceptions, slot);
         let node = &mut self.nodes[idx];
-        node.first_child = slot(root.first_child);
-        node.sizes = root.sizes;
-        node.files = root.files;
         node.mtime = root.mtime;
-        node.ino = root.ino;
-        node.links = root.links;
-        node.mode = root.mode;
-        node.owner = owner(root.owner);
-        node.storage = root.storage;
-        node.set_read_error(root.read_error());
+        node.link = root.link;
+        let kept = IS_DIR | IS_REGULAR;
+        node.meta = node.meta & kept | root.meta & !kept & !(OWNER_MASK << OWNER_SHIFT);
+        if root.meta & HAS_DETAILS != 0 {
+            match owner_remap[root.owner()] {
+                Some(owner) => node.meta |= owner << OWNER_SHIFT,
+                None => node.meta &= !HAS_DETAILS,
+            }
+        }
 
         if metric != SizeMetric::Allocated {
             for &child in &slots {
-                sort_children(&mut self.nodes, child as usize, metric);
+                self.sort_children(child as usize, metric);
             }
         }
 
         // Ancestors: adjust totals and keep children sorted by size.
-        let mut p = self.nodes[idx].parent();
+        let new_sizes = self.sizes(idx);
+        let new_files = self.files(idx);
+        let parent = self.nodes[idx].parent();
+        self.add_to_folders(parent, old_sizes, old_files, false);
+        self.add_to_folders(parent, new_sizes, new_files, true);
+        for (path, charged, kind) in doubled {
+            self.kinds[kind as usize].sizes -= charged;
+            self.add_to_folders(self.nodes[path].parent(), charged, 0, false);
+        }
+        let mut p = parent;
         while let Some(i) = p {
-            let n = &mut self.nodes[i];
-            n.sizes -= old_sizes;
-            n.sizes += root.sizes;
-            n.files = n.files - old_files + root.files;
-            p = n.parent();
-            sort_children(&mut self.nodes, i, metric);
+            p = self.nodes[i].parent();
+            self.sort_children(i, metric);
         }
 
-        let fresh_links: HashMap<_, _> = sub.hard_links.values().map(|link| (link.id, link.sizes)).collect();
-        if !fresh_links.is_empty() {
-            for link in self.hard_links.values_mut() {
-                if let Some(&sizes) = fresh_links.get(&link.id) {
-                    link.sizes = sizes;
-                }
-            }
-            self.hard_links.extend(sub.hard_links.into_iter().map(|(id, link)| (slots[id] as usize, link)));
-        }
-        if removed_links || !fresh_links.is_empty() {
+        if removed_links || !sub.links.is_empty() {
             self.rebalance_hard_links(metric);
         }
         self.trim_free_tail();
         self.names.compact(&mut self.nodes);
     }
-}
-
-fn sort_children(nodes: &mut [Node], idx: usize, metric: SizeMetric) {
-    let first = nodes[idx].first_child;
-    if first == NONE || nodes[first as usize].next_sibling == NONE {
-        return;
-    }
-    let mut children = child_links(nodes, idx);
-    children.sort_by_key(|&child| std::cmp::Reverse(nodes[child as usize].sizes.get(metric)));
-    link_children(nodes, idx, &children);
 }
 
 #[derive(Default)]
@@ -872,7 +1139,7 @@ impl Walker<'_> {
         }
         let Ok(entries) = fs::read_dir(path) else {
             self.progress.unreadable_dirs.fetch_add(1, Ordering::Relaxed);
-            self.scanner.lock().unwrap().nodes[idx].set_read_error(true);
+            self.scanner.lock().unwrap().tree.nodes[idx].set_read_error(true);
             return;
         };
 
@@ -926,8 +1193,8 @@ impl Walker<'_> {
         self.flush(idx, &mut batch, &mut children, &mut directories);
         {
             let mut scanner = self.scanner.lock().unwrap();
-            link_children(&mut scanner.nodes, idx, &children);
-            scanner.nodes[idx].set_read_error(read_error);
+            scanner.tree.link_children(idx, &children);
+            scanner.tree.nodes[idx].set_read_error(read_error);
         }
         self.progress.unreadable_dirs.fetch_add(u64::from(read_error), Ordering::Relaxed);
         directories.into_par_iter().for_each(|(child, path)| self.walk(child, &path));
@@ -947,13 +1214,12 @@ impl Walker<'_> {
             let mut scanner = self.scanner.lock().unwrap();
             let (mut files, mut bytes) = (0, 0);
             for PendingNode { entry, path, hard_link } in batch.drain(..) {
-                let idx = scanner.add(Some(parent), &entry);
+                let idx = scanner.add(Some(parent), &entry, hard_link);
                 if let Some(path) = path {
                     directories.push((idx, path));
                 } else {
-                    scanner.count_file(idx, &entry.name, hard_link);
                     files += 1;
-                    bytes += scanner.nodes[idx].sizes.allocated;
+                    bytes += scanner.tree.sizes(idx).allocated;
                 }
                 children.push(link_id(idx));
             }
@@ -964,15 +1230,10 @@ impl Walker<'_> {
     }
 }
 
-#[derive(Default)]
 struct Scanner {
-    nodes: Vec<Node>,
-    names: Names,
-    owners: Owners,
+    tree: Tree,
     kind_map: HashMap<String, u32>,
-    kinds: Vec<KindStat>,
-    hard_links: HashMap<usize, HardLink>,
-    credited_links: HashSet<FileId>,
+    link_groups: HashMap<FileId, u32>,
 }
 
 /// Scans the root in parallel, building the final arena one batch at a time.
@@ -980,7 +1241,9 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
     let walk_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let metadata = fs::metadata(&walk_root).ok();
     let scope = platform::ScanScope::new(&walk_root, metadata.as_ref());
-    let mut scanner = Scanner { names: Names::indexed(), ..Scanner::default() };
+    let mut tree = Tree::empty(Vec::new());
+    tree.names = Names::indexed();
+    let mut scanner = Scanner { tree, kind_map: HashMap::new(), link_groups: HashMap::new() };
     scanner.add(None, &Entry {
         name: root.as_os_str().to_owned(),
         name_hash: name_hash(root.as_os_str().as_encoded_bytes()),
@@ -989,7 +1252,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
         is_regular: false,
         mtime: metadata.as_ref().map_or(0, platform::mtime),
         details: metadata.as_ref().and_then(platform::entry_details),
-    });
+    }, None);
     let walker = Walker { scanner: Mutex::new(scanner), scope, progress };
     walker.walk(0, &walk_root);
     if progress.cancel.load(Ordering::Relaxed) {
@@ -1000,48 +1263,71 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
 }
 
 impl Scanner {
-    /// Packs `entry` into a new node. Its children are linked once the
-    /// whole folder has been read.
-    fn add(&mut self, parent: Option<usize>, entry: &Entry) -> usize {
-        let idx = self.nodes.len();
-        link_id(idx);
-        let name = self.names.intern(entry.name.as_encoded_bytes(), entry.name_hash);
+    /// Packs `entry` into a new node and counts a file towards its kind.
+    /// Folder totals and children are filled in later.
+    fn add(&mut self, parent: Option<usize>, entry: &Entry, hard_link: Option<FileId>) -> usize {
+        let tree = &mut self.tree;
+        let idx = tree.nodes.len();
+        let key = link_id(idx);
+        let name = tree.names.intern(entry.name.as_encoded_bytes(), entry.name_hash);
+        let mut meta = if entry.is_dir { IS_DIR } else { 0 } | if entry.is_regular { IS_REGULAR } else { 0 };
+        let ino = entry.details.map(|details| {
+            let (dev, ino) = details.identity;
+            if let Some(owner) = tree.owners.intern((dev, details.owner, details.group)) {
+                meta |= HAS_DETAILS
+                    | u32::from(details.mode) & MODE_MASK
+                    | owner << OWNER_SHIFT
+                    | details.storage.code() << STORAGE_SHIFT;
+            }
+            ino
+        });
         let mut node = Node {
-            sizes: entry.sizes,
             name,
             parent: parent.map_or(NONE, link_id),
-            kind: NO_KIND,
-            files: u32::from(!entry.is_dir),
             mtime: u32::try_from(entry.mtime.max(0)).unwrap_or(u32::MAX),
-            flags: if entry.is_dir { IS_DIR } else { 0 } | if entry.is_regular { IS_REGULAR } else { 0 },
+            kind: NO_KIND,
+            meta,
             ..Node::default()
         };
-        if let Some(details) = entry.details {
-            let (dev, ino) = details.identity;
-            node.owner = self.owners.intern((dev, details.owner, details.group));
-            node.ino = ino;
-            node.links = details.links;
-            node.mode = details.mode;
-            node.storage = Some(details.storage);
+        if entry.is_dir {
+            node.size = tree.new_folder(Folder { ino: ino.unwrap_or(0), ..Folder::default() });
+            node.link = entry.details.map_or(0, |details| details.links);
+            tree.nodes.push(node);
+            return idx;
         }
-        self.nodes.push(node);
-        idx
-    }
 
-    fn count_file(&mut self, idx: usize, name: &OsStr, hard_link: Option<FileId>) {
-        let node = &mut self.nodes[idx];
+        node.kind = self.kind_for(&entry.name.to_string_lossy());
+        let tree = &mut self.tree;
         if let Some(id) = hard_link {
-            self.hard_links.insert(idx, HardLink { id, sizes: node.sizes });
-            if !self.credited_links.insert(id) {
-                node.sizes = Sizes::default();
+            let next = tree.links.len() as u32;
+            let group = *self.link_groups.entry(id).or_insert(next);
+            if group == next {
+                let links = entry.details.map_or(2, |details| details.links);
+                // The first path seen counts the bytes.
+                tree.links.push(LinkGroup { id, sizes: entry.sizes, charged: entry.sizes, credited: key, links, paths: 0 });
             }
+            tree.links[group as usize].paths += 1;
+            node.link = group;
+            node.meta |= HARD_LINK;
+            tree.nodes.push(node);
+        } else {
+            let folder_ino = parent.map_or(0, |parent| tree.folder(parent).ino);
+            let delta = ino.map_or(0, |ino| ino.wrapping_sub(folder_ino) as i64);
+            node.link = match i32::try_from(delta) {
+                Ok(delta) if delta as u32 != FAR_INO => delta as u32,
+                _ => {
+                    tree.exceptions.ino.insert(key, ino.unwrap_or(0));
+                    FAR_INO
+                }
+            };
+            tree.nodes.push(node);
+            tree.set_file_sizes(idx, entry.sizes);
         }
-        let kind = self.kind_for(&name.to_string_lossy());
-        let node = &mut self.nodes[idx];
-        node.kind = kind;
-        let kind = &mut self.kinds[kind as usize];
-        kind.sizes += node.sizes;
+        let sizes = tree.sizes(idx);
+        let kind = &mut tree.kinds[tree.nodes[idx].kind as usize];
+        kind.sizes += sizes;
         kind.count += 1;
+        idx
     }
 
     fn kind_for(&mut self, name: &str) -> u32 {
@@ -1058,64 +1344,56 @@ impl Scanner {
         if let Some(&kind) = self.kind_map.get(key.as_ref()) {
             return kind;
         }
-        let kind = self.kinds.len() as u32;
+        let kinds = &mut self.tree.kinds;
+        let kind = kinds.len() as u32;
         let name = if key.is_empty() { "(no extension)".into() } else { format!(".{key}") };
-        self.kinds.push(KindStat { name, sizes: Sizes::default(), count: 0, color: [0; 3] });
+        kinds.push(KindStat { name, sizes: Sizes::default(), count: 0, color: [0; 3] });
         self.kind_map.insert(key.into_owned(), kind);
         kind
     }
 
-    fn finish(mut self) -> Tree {
+    fn finish(self) -> Tree {
+        let mut tree = self.tree;
         // The name index is only needed while names arrive. The buffer keeps
         // its spare capacity: those pages were never touched, while
         // shrinking could copy the whole buffer.
-        self.names.index = None;
+        tree.names.index = None;
+        tree.owners.index = HashMap::new();
 
         // Every parent was inserted before its children. Walking backwards
         // gives each folder its full totals before adding them to its parent.
-        for idx in (1..self.nodes.len()).rev() {
-            let node = &self.nodes[idx];
-            let (sizes, files) = (node.sizes, node.files);
-            let parent = node.parent().expect("scan node has a parent");
-            self.nodes[parent].sizes += sizes;
-            self.nodes[parent].files += files;
+        for idx in (1..tree.nodes.len()).rev() {
+            let (sizes, files) = (tree.sizes(idx), tree.files(idx) as u32);
+            let parent = tree.nodes[idx].parent().expect("scan node has a parent");
+            let folder = tree.folder_mut(parent);
+            folder.sizes += sizes;
+            folder.files += files;
         }
 
         // Sort children largest first (required by the treemap layout).
-        for i in 0..self.nodes.len() {
-            sort_children(&mut self.nodes, i, SizeMetric::Allocated);
-        }
+        tree.sort_by_size(SizeMetric::Allocated);
 
         // Order kinds by size and remap the indices stored in the nodes.
-        let mut order: Vec<usize> = (0..self.kinds.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.kinds[i].sizes.allocated));
+        let mut order: Vec<usize> = (0..tree.kinds.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(tree.kinds[i].sizes.allocated));
         let mut remap = vec![0u32; order.len()];
         for (new, &old) in order.iter().enumerate() {
             remap[old] = new as u32;
         }
         let mut unreadable_dirs = 0;
-        for n in &mut self.nodes {
+        for n in &mut tree.nodes {
             unreadable_dirs += u64::from(n.read_error());
             if n.kind != NO_KIND {
                 n.kind = remap[n.kind as usize];
             }
         }
-        let mut old: Vec<Option<KindStat>> = self.kinds.into_iter().map(Some).collect();
-        let mut kinds: Vec<KindStat> = order.iter().map(|&o| old[o].take().unwrap()).collect();
-        for (rank, k) in kinds.iter_mut().enumerate() {
+        let mut old: Vec<Option<KindStat>> = std::mem::take(&mut tree.kinds).into_iter().map(Some).collect();
+        tree.kinds = order.iter().map(|&o| old[o].take().unwrap()).collect();
+        for (rank, k) in tree.kinds.iter_mut().enumerate() {
             k.color = crate::kinds::color_for_rank(rank);
         }
-
-        self.owners.index = HashMap::new();
-        Tree {
-            nodes: self.nodes,
-            names: self.names,
-            owners: self.owners,
-            kinds,
-            unreadable_dirs,
-            hard_links: self.hard_links,
-            free_nodes: Vec::new(),
-        }
+        tree.unreadable_dirs = unreadable_dirs;
+        tree
     }
 }
 
@@ -1124,9 +1402,9 @@ impl Tree {
     /// Panics unless totals, kind statistics, hard-link charges, links and
     /// child order all agree.
     pub(crate) fn check_invariants(&self, metric: SizeMetric) {
-        let live = |idx: usize| idx == 0 || self.nodes[idx].parent().is_some();
         let mut kinds = vec![(Sizes::default(), 0u64); self.kinds.len()];
-        for idx in (0..self.nodes.len()).filter(|&idx| live(idx)) {
+        let mut paths = vec![(0u32, Sizes::default()); self.links.len()];
+        for idx in (0..self.nodes.len()).filter(|&idx| self.is_live(idx)) {
             let _ = self.name(idx);
             let children: Vec<usize> = self.children(idx).collect();
             for &child in &children {
@@ -1145,24 +1423,24 @@ impl Tree {
                 assert_eq!(self.sizes(idx), sizes, "folder {idx} total");
                 assert_eq!(self.files(idx), files, "folder {idx} file count");
             } else {
-                assert_eq!(self.files(idx), 1);
                 let kind = &mut kinds[self.kind(idx) as usize];
                 kind.0 += self.sizes(idx);
                 kind.1 += 1;
+                if self.nodes[idx].is_linked() {
+                    let group = &mut paths[self.nodes[idx].link as usize];
+                    group.0 += 1;
+                    group.1 += self.sizes(idx);
+                }
             }
         }
         for (stat, (sizes, count)) in self.kinds.iter().zip(kinds) {
             assert_eq!((stat.sizes, stat.count), (sizes, count), "kind {}", stat.name);
         }
-        let mut charged = HashMap::<FileId, (Sizes, Sizes)>::new();
-        for (&idx, link) in &self.hard_links {
-            assert!(live(idx));
-            let entry = charged.entry(link.id).or_insert((link.sizes, Sizes::default()));
-            assert_eq!(entry.0, link.sizes, "hard-link sizes disagree");
-            entry.1 += self.sizes(idx);
-        }
-        for (expected, credited) in charged.values() {
-            assert_eq!(expected, credited, "a linked inode is charged once");
+        for (group, (count, charged)) in self.links.iter().zip(paths) {
+            assert_eq!(group.paths, count, "paths of a linked inode");
+            if count > 0 {
+                assert_eq!(charged, group.sizes, "a linked inode is charged once, in full");
+            }
         }
     }
 }
@@ -1252,7 +1530,7 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         tree.remove(parent, SizeMetric::Allocated);
         tree.check_invariants(SizeMetric::Allocated);
-        assert_eq!(tree.sizes(0), rescan(&root).nodes[0].sizes);
+        assert_eq!(tree.sizes(0), rescan(&root).sizes(0));
         assert_eq!(tree.find_path(&folder), None);
         assert_eq!(tree.find_path(&unchanged), Some(kept_idx));
         assert!(tree.nodes.len() < original_slots);
@@ -1288,6 +1566,86 @@ mod tests {
                 assert_eq!(tree.path(tree.find_path(&path).unwrap()), path);
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packed_sizes_round_trip() {
+        const GIB: u64 = 1 << 30;
+        let cases = [
+            (0, 0),
+            (4096, 1),
+            (4096, 4095),
+            (4096, 4096),
+            (8192, 4097),
+            (0, 10),
+            (10, 10),
+            (12_288, 100),
+            ((u64::from(u32::MAX) - 1).next_multiple_of(4096), u64::from(u32::MAX) - 1),
+            (u64::from(u32::MAX).next_multiple_of(4096), u64::from(u32::MAX)),
+            (4096, 5 * GIB),
+            (6 * GIB, 5 * GIB),
+            (5 * GIB, 5 * GIB),
+        ];
+        let kind = KindStat { name: ".bin".into(), sizes: Sizes::default(), count: 0, color: [0; 3] };
+        let mut tree = Tree::synthetic(vec![kind]);
+        let folder = tree.push_child(0, "folder", Sizes::default(), NO_KIND);
+        let files: Vec<usize> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, &(allocated, logical))| tree.push_child(folder, &format!("{i}.bin"), Sizes { allocated, logical }, 0))
+            .collect();
+        for (&idx, &(allocated, logical)) in files.iter().zip(&cases) {
+            assert_eq!(tree.entry_sizes(idx), Sizes { allocated, logical }, "case {idx}");
+        }
+        let total = cases.iter().fold(Sizes::default(), |mut sum, &(allocated, logical)| {
+            sum += Sizes { allocated, logical };
+            sum
+        });
+        assert_eq!(tree.sizes(0), total);
+        assert_eq!(tree.files(0), cases.len() as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanned_sizes_and_identities_match_the_file_system() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("dinv-exact-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let inner = root.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        write(&inner.join("small.txt"), 10);
+        write(&inner.join("block.txt"), 8192);
+        fs::File::create(inner.join("huge.bin")).unwrap().set_len(5 << 30).unwrap();
+        std::os::unix::fs::symlink("small.txt", inner.join("link")).unwrap();
+        fs::hard_link(inner.join("small.txt"), root.join("alias.txt")).unwrap();
+
+        let check = |tree: &Tree| {
+            tree.check_invariants(SizeMetric::Allocated);
+            for path in [&root, &inner, &inner.join("small.txt"), &inner.join("block.txt"), &inner.join("huge.bin"),
+                         &inner.join("link"), &root.join("alias.txt")] {
+                let idx = tree.find_path(path).unwrap();
+                let metadata = fs::symlink_metadata(path).unwrap();
+                let details = tree.details(idx).unwrap();
+                assert_eq!(details.identity, (metadata.dev(), metadata.ino()), "{}", path.display());
+                assert_eq!(u64::from(details.links), metadata.nlink(), "{}", path.display());
+                if !metadata.is_dir() {
+                    let expected = Sizes { allocated: crate::platform::disk_size(&metadata), logical: metadata.len() };
+                    assert_eq!(tree.entry_sizes(idx), expected, "{}", path.display());
+                }
+            }
+        };
+        let mut tree = scan(&root, &Progress::default()).unwrap();
+        check(&tree);
+        let inner_idx = tree.find_path(&inner).unwrap();
+        tree.replace_subtree(inner_idx, scan(&inner, &Progress::default()).unwrap(), SizeMetric::Allocated);
+        check(&tree);
+
+        let huge = tree.find_path(&inner.join("huge.bin")).unwrap();
+        fs::remove_file(inner.join("huge.bin")).unwrap();
+        tree.remove(huge, SizeMetric::Allocated);
+        tree.check_invariants(SizeMetric::Allocated);
+        assert_eq!(tree.sizes(0), scan(&root, &Progress::default()).unwrap().sizes(0));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1340,7 +1698,7 @@ mod tests {
         write(&second, 12_000);
         tree.replace_subtree(a_idx, fresh_scan(&a), SizeMetric::Logical);
         tree.check_invariants(SizeMetric::Logical);
-        assert_eq!(tree.sizes(0), fresh_scan(&root).nodes[0].sizes);
+        assert_eq!(tree.sizes(0), fresh_scan(&root).sizes(0));
 
         let credited = [first, second].into_iter().find(|path| {
             tree.sizes(tree.find_path(path).unwrap()).logical > 0
@@ -1350,7 +1708,7 @@ mod tests {
         tree.remove(credited_idx, SizeMetric::Logical);
         tree.check_invariants(SizeMetric::Logical);
         assert_eq!(tree.files(0), 1);
-        assert_eq!(tree.sizes(0), fresh_scan(&root).nodes[0].sizes);
+        assert_eq!(tree.sizes(0), fresh_scan(&root).sizes(0));
         assert_eq!(tree.kinds.iter().map(|kind| kind.sizes.logical).sum::<u64>(), 12_000);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1367,7 +1725,7 @@ mod tests {
         write(&root.join("sub/médium.dat"), 5000);
 
         let tree = scan(&root, &Progress::default()).unwrap();
-        assert_eq!(std::mem::size_of::<Node>(), 64);
+        assert_eq!(std::mem::size_of::<Node>(), 32);
         let names: Vec<_> = tree.children(0).map(|idx| tree.name(idx).to_owned()).collect();
         assert_eq!(names, ["big.txt", "sub", "small.txt"]);
         let medium = tree.find_path(&root.join("sub/médium.dat")).unwrap();

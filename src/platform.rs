@@ -119,6 +119,40 @@ impl Storage {
     }
 }
 
+impl Storage {
+    /// A small code for packing into a node, never zero.
+    pub fn code(self) -> u32 {
+        match self {
+            #[cfg(unix)]
+            Self::Local => 1,
+            #[cfg(target_os = "macos")]
+            Self::Compressed => 2,
+            #[cfg(unix)]
+            Self::Sparse => 3,
+            #[cfg(target_os = "macos")]
+            Self::CloudOnly => 4,
+            #[cfg(unix)]
+            Self::Other => 5,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            #[cfg(unix)]
+            1 => Some(Self::Local),
+            #[cfg(target_os = "macos")]
+            2 => Some(Self::Compressed),
+            #[cfg(unix)]
+            3 => Some(Self::Sparse),
+            #[cfg(target_os = "macos")]
+            4 => Some(Self::CloudOnly),
+            #[cfg(unix)]
+            5 => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct EntryDetails {
     pub identity: (u64, u64),
