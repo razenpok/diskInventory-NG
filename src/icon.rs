@@ -27,10 +27,7 @@ fn sample_tree() -> Tree {
         for &(size, kind) in *files {
             let sizes = Sizes { allocated: size, logical: size };
             tree.push_child(dir, "", sizes, kind);
-            tree.nodes[dir].sizes += sizes;
         }
-        let sizes = tree.nodes[dir].sizes;
-        tree.nodes[0].sizes += sizes;
     }
     tree.sort_by_size(SizeMetric::Allocated);
     tree
@@ -98,7 +95,7 @@ pub fn render(size: usize) -> Vec<u8> {
     for (n, &(r, idx)) in blocks.iter().enumerate() {
         let [x0, y0, x1, y1] = r;
         let z = 0.10 + 0.05 * ((n * 7919 + idx * 31) % 5) as f32;
-        let color = tree.kinds[tree.nodes[idx].kind as usize].color.map(|c| c as f32 / 255.0);
+        let color = tree.kinds[tree.kind(idx) as usize].color.map(|c| c as f32 / 255.0);
         let dark = |f: f32| Some(color.map(|c| c * f));
 
         // The two visible sides: x = x1 (right) and y = y1 (left).

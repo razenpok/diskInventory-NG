@@ -646,12 +646,11 @@ impl App {
         let Some(tree) = &self.tree else { return };
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let root = &tree.nodes[0];
                 ui.scope(|ui| {
                     ui.set_max_width(ui.available_width() / 4.0);
                     ui.add(egui::Label::new(tree.path(0).display().to_string()).truncate());
                 });
-                ui.label(format!("— {} in {} files", fmt_size(root.sizes.get(self.size_metric)), root.files));
+                ui.label(format!("— {} in {} files", fmt_size(tree.size(0, self.size_metric)), tree.files(0)));
                 if let Err(error) = show_read_errors(ui, tree.unreadable_dirs) {
                     self.error = Some(error.to_string());
                 }
@@ -674,7 +673,7 @@ impl App {
                 }
                 if self.selection.members.len() > 1 {
                     let size: u64 = self.selection.top_level(tree).iter()
-                        .map(|&idx| tree.nodes[idx].sizes.get(self.size_metric)).sum();
+                        .map(|&idx| tree.size(idx, self.size_metric)).sum();
                     ui.separator();
                     ui.label(format!("{} selected · {}", self.selection.members.len(), fmt_size(size)));
                 } else if let Some(h) = self.hovered.or(self.selection.primary) {
@@ -731,7 +730,7 @@ impl App {
                     } else {
                         ui.add_space(16.0 + ui.spacing().item_spacing.x);
                     }
-                    let color = match n.kind {
+                    let color = match n.kind() {
                         NO_KIND => rgb(crate::kinds::FOLDER),
                         k => rgb(tree.kinds[k as usize].color),
                     };
@@ -758,8 +757,8 @@ impl App {
                             action = Some((a, idx));
                         }
                     });
-                    let size = n.sizes.get(self.size_metric);
-                    let parent_size = n.parent().map(|p| tree.nodes[p].sizes.get(self.size_metric)).unwrap_or(size).max(1);
+                    let size = tree.size(idx, self.size_metric);
+                    let parent_size = n.parent().map(|p| tree.size(p, self.size_metric)).unwrap_or(size).max(1);
                     let pct = size as f32 / parent_size as f32;
                     let entry_size = tree.entry_sizes(idx).get(self.size_metric);
                     let size_label = ui.label(RichText::new(fmt_size(entry_size)).weak());
@@ -797,12 +796,12 @@ impl App {
 
     fn kinds_panel(&mut self, ui: &mut egui::Ui) {
         let Some(tree) = &self.tree else { return };
-        let selected_kind = self.selection.primary.map(|s| tree.nodes[s].kind);
+        let selected_kind = self.selection.primary.map(|s| tree.kind(s));
         let inspector_h = if self.show_inspector { 230.0 } else { 0.0 };
 
         let export = ui.horizontal_wrapped(|ui| {
             ui.heading("File Kinds");
-            ui.add_enabled(tree.nodes[0].files > 0, egui::Button::new("Export CSV…")).clicked()
+            ui.add_enabled(tree.files(0) > 0, egui::Button::new("Export CSV…")).clicked()
         }).inner;
         if export
             && let Some(path) = rfd::FileDialog::new()
@@ -869,7 +868,7 @@ impl App {
         };
         let n = &tree.nodes[sel];
         let sizes = tree.entry_sizes(sel);
-        let total = tree.nodes[0].sizes.get(self.size_metric).max(1);
+        let total = tree.size(0, self.size_metric).max(1);
         egui::Grid::new("inspector").num_columns(2).show(ui, |ui| {
             ui.label("Name");
             ui.add(egui::Label::new(RichText::new(tree.name(sel).to_string_lossy()).strong()).truncate());
@@ -888,14 +887,14 @@ impl App {
                 ui.end_row();
             }
             ui.label("Share of Scan");
-            let share = ui.label(format!("{:.2} %", n.sizes.get(self.size_metric) as f64 * 100.0 / total as f64));
-            if n.sizes != sizes {
+            let share = ui.label(format!("{:.2} %", tree.size(sel, self.size_metric) as f64 * 100.0 / total as f64));
+            if tree.sizes(sel) != sizes {
                 share.on_hover_text("The scan counts these hard-linked bytes under another path");
             }
             ui.end_row();
             if n.is_dir() {
                 ui.label("Files");
-                ui.label(n.files.to_string());
+                ui.label(tree.files(sel).to_string());
                 ui.end_row();
             }
             ui.label("Modified");
@@ -1026,9 +1025,9 @@ impl App {
         if let Some(h) = self.hovered {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(tree.name(h).to_string_lossy());
-                ui.label(format!("{} — {}", fmt_size(tree.nodes[h].sizes.get(self.size_metric)), tree.kind_name(h)));
+                ui.label(format!("{} — {}", fmt_size(tree.size(h, self.size_metric)), tree.kind_name(h)));
                 if let Some(f) = tree.nodes[h].parent().filter(|&p| p != self.zoom) {
-                    let size = tree.nodes[f].sizes.get(self.size_metric);
+                    let size = tree.size(f, self.size_metric);
                     ui.weak(format!("in {} — {}", tree.name(f).to_string_lossy(), fmt_size(size)));
                 }
             });
@@ -1432,7 +1431,7 @@ mod tests {
         let tree = app.tree.as_ref().unwrap();
         let original_selected = tree.find_path(&selected).unwrap();
         app.zoom = tree.find_path(&folder).unwrap();
-        app.kind_filter = Some(tree.nodes[original_selected].kind);
+        app.kind_filter = Some(tree.kind(original_selected));
         app.select(original_selected);
 
         fs::write(root.join("large.bin"), vec![1; 16_384]).unwrap();

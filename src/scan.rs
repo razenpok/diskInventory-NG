@@ -78,16 +78,16 @@ const READ_ERROR: u8 = 4;
 #[derive(Clone)]
 pub struct Node {
     /// Sizes in bytes (recursive for directories).
-    pub sizes: Sizes,
+    sizes: Sizes,
     ino: u64,
     name: u32,
     parent: u32,
     /// Children are sorted by size (largest first) once the scan is finished.
     first_child: u32,
     next_sibling: u32,
-    pub kind: u32,
+    kind: u32,
     /// Number of files contained (1 for a file).
-    pub files: u32,
+    files: u32,
     links: u32,
     /// Modification time, seconds since the Unix epoch, or 0 if unknown.
     mtime: u32,
@@ -137,6 +137,11 @@ impl Node {
 
     pub fn read_error(&self) -> bool {
         self.flags & READ_ERROR != 0
+    }
+
+    /// The node's file kind, or [`NO_KIND`] for a folder.
+    pub fn kind(&self) -> u32 {
+        self.kind
     }
 
     pub fn mtime(&self) -> i64 {
@@ -303,7 +308,8 @@ impl Tree {
     }
 
     /// Adds a file, or a folder when `kind` is [`NO_KIND`], after the
-    /// existing children of `parent`. Folder sizes are left to the caller.
+    /// existing children of `parent`, and adds its size and file count to
+    /// every folder above it.
     pub(crate) fn push_child(&mut self, parent: usize, name: &str, sizes: Sizes, kind: u32) -> usize {
         let idx = self.nodes.len();
         let (name, name_len) = self.names.push(OsStr::new(name));
@@ -321,6 +327,13 @@ impl Tree {
         let mut children = child_links(&self.nodes, parent);
         children.push(link_id(idx));
         link_children(&mut self.nodes, parent, &children);
+        let files = u32::from(!is_dir);
+        let mut folder = Some(parent);
+        while let Some(f) = folder {
+            self.nodes[f].sizes += sizes;
+            self.nodes[f].files += files;
+            folder = self.nodes[f].parent();
+        }
         idx
     }
 
@@ -335,6 +348,25 @@ impl Tree {
             next = self.nodes[child].next_sibling;
             Some(child)
         })
+    }
+
+    /// Credited sizes: recursive for folders, and zero for all but one path
+    /// of a hard-linked file.
+    pub fn sizes(&self, idx: usize) -> Sizes {
+        self.nodes[idx].sizes
+    }
+
+    pub fn size(&self, idx: usize, metric: SizeMetric) -> u64 {
+        self.sizes(idx).get(metric)
+    }
+
+    /// Number of files contained, 1 for a file.
+    pub fn files(&self, idx: usize) -> u64 {
+        u64::from(self.nodes[idx].files)
+    }
+
+    pub fn kind(&self, idx: usize) -> u32 {
+        self.nodes[idx].kind
     }
 
     pub fn has_children(&self, idx: usize) -> bool {
@@ -903,6 +935,55 @@ impl Scanner {
 }
 
 #[cfg(test)]
+impl Tree {
+    /// Panics unless totals, kind statistics, hard-link charges, links and
+    /// child order all agree.
+    pub(crate) fn check_invariants(&self, metric: SizeMetric) {
+        let live = |idx: usize| idx == 0 || self.nodes[idx].parent().is_some();
+        let mut kinds = vec![(Sizes::default(), 0u64); self.kinds.len()];
+        for idx in (0..self.nodes.len()).filter(|&idx| live(idx)) {
+            let _ = self.name(idx);
+            let children: Vec<usize> = self.children(idx).collect();
+            for &child in &children {
+                assert_eq!(self.nodes[child].parent(), Some(idx), "child {child} of {idx} points elsewhere");
+            }
+            for pair in children.windows(2) {
+                assert!(self.size(pair[0], metric) >= self.size(pair[1], metric), "children of {idx} out of order");
+            }
+            if self.nodes[idx].is_dir() {
+                let mut sizes = Sizes::default();
+                let mut files = 0;
+                for &child in &children {
+                    sizes += self.sizes(child);
+                    files += self.files(child);
+                }
+                assert_eq!(self.sizes(idx), sizes, "folder {idx} total");
+                assert_eq!(self.files(idx), files, "folder {idx} file count");
+            } else {
+                assert_eq!(self.files(idx), 1);
+                let kind = &mut kinds[self.kind(idx) as usize];
+                kind.0 += self.sizes(idx);
+                kind.1 += 1;
+            }
+        }
+        for (stat, (sizes, count)) in self.kinds.iter().zip(kinds) {
+            assert_eq!((stat.sizes, stat.count), (sizes, count), "kind {}", stat.name);
+        }
+        let mut charged = HashMap::<FileId, (Sizes, Sizes)>::new();
+        for (&idx, link) in &self.hard_links {
+            assert!(live(idx));
+            let entry = charged.entry(link.id).or_insert((link.sizes, Sizes::default()));
+            assert_eq!(entry.0, link.sizes, "hard-link sizes disagree");
+            entry.1 += self.sizes(idx);
+        }
+        for (expected, credited) in charged.values() {
+            assert_eq!(expected, credited, "a linked inode is charged once");
+        }
+    }
+}
+
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -933,11 +1014,12 @@ mod tests {
         let a = find(&tree, "a");
         let sub = scan(&root.join("a"), &Progress::default()).unwrap();
         tree.replace_subtree(a, sub, SizeMetric::Logical);
+        tree.check_invariants(SizeMetric::Logical);
 
         let full = scan(&root, &Progress::default()).unwrap();
-        assert_eq!(tree.nodes[0].sizes, full.nodes[0].sizes);
-        assert_eq!(tree.nodes[0].files, full.nodes[0].files);
-        assert_eq!(tree.nodes[a].sizes, full.nodes[find(&full, "a")].sizes);
+        assert_eq!(tree.sizes(0), full.sizes(0));
+        assert_eq!(tree.files(0), full.files(0));
+        assert_eq!(tree.sizes(a), full.sizes(find(&full, "a")));
         // The biggest child comes first again.
         assert_eq!(tree.children(0).next().unwrap(), a);
         for name in [".txt", ".jpg", ".bin"] {
@@ -968,6 +1050,7 @@ mod tests {
         let original_names = tree.names.bytes.len();
         for _ in 0..10 {
             tree.replace_subtree(parent, rescan(&folder), SizeMetric::Allocated);
+            tree.check_invariants(SizeMetric::Allocated);
             // Replaced names are reclaimed, and every name still resolves.
             assert!(tree.names.bytes.len() <= original_names * 3, "{}", tree.names.bytes.len());
             for file in [0, BATCH_SIZE + 2] {
@@ -977,16 +1060,34 @@ mod tests {
             assert_eq!(tree.nodes.len(), original_slots);
             assert_eq!(tree.nodes.capacity(), original_capacity);
             assert_eq!(tree.find_path(&unchanged), Some(kept_idx));
-            assert_eq!(tree.nodes[parent].files, (BATCH_SIZE + 3) as u32);
+            assert_eq!(tree.files(parent), (BATCH_SIZE + 3) as u64);
             assert_eq!(tree.kinds.iter().find(|kind| kind.name == ".log").unwrap().count, (BATCH_SIZE + 3) as u64);
         }
 
         fs::remove_dir_all(&folder).unwrap();
         tree.remove(parent, SizeMetric::Allocated);
-        assert_eq!(tree.nodes[0].sizes, rescan(&root).nodes[0].sizes);
+        tree.check_invariants(SizeMetric::Allocated);
+        assert_eq!(tree.sizes(0), rescan(&root).nodes[0].sizes);
         assert_eq!(tree.find_path(&folder), None);
         assert_eq!(tree.find_path(&unchanged), Some(kept_idx));
         assert!(tree.nodes.len() < original_slots);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_size_metric_keeps_invariants() {
+        let root = std::env::temp_dir().join(format!("dinv-metric-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        write(&root.join("a/one.txt"), 5000);
+        write(&root.join("two.bin"), 100);
+        write(&root.join("three.bin"), 4097);
+        let mut tree = scan(&root, &Progress::default()).unwrap();
+        tree.check_invariants(SizeMetric::Allocated);
+        for metric in [SizeMetric::Logical, SizeMetric::Allocated, SizeMetric::Logical] {
+            tree.sort_by_size(metric);
+            tree.check_invariants(metric);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1016,21 +1117,23 @@ mod tests {
 
         let fresh_scan = |path: &Path| scan(path, &Progress::default()).unwrap();
         let mut tree = fresh_scan(&root);
-        assert_eq!(tree.nodes[0].sizes.logical, 4096);
-        assert_eq!(tree.nodes[0].files, 2);
+        assert_eq!(tree.sizes(0).logical, 4096);
+        assert_eq!(tree.files(0), 2);
         let a_idx = tree.find_path(&a).unwrap();
         write(&second, 12_000);
         tree.replace_subtree(a_idx, fresh_scan(&a), SizeMetric::Logical);
-        assert_eq!(tree.nodes[0].sizes, fresh_scan(&root).nodes[0].sizes);
+        tree.check_invariants(SizeMetric::Logical);
+        assert_eq!(tree.sizes(0), fresh_scan(&root).nodes[0].sizes);
 
         let credited = [first, second].into_iter().find(|path| {
-            tree.nodes[tree.find_path(path).unwrap()].sizes.logical > 0
+            tree.sizes(tree.find_path(path).unwrap()).logical > 0
         }).unwrap();
         let credited_idx = tree.find_path(&credited).unwrap();
         fs::remove_file(credited).unwrap();
         tree.remove(credited_idx, SizeMetric::Logical);
-        assert_eq!(tree.nodes[0].files, 1);
-        assert_eq!(tree.nodes[0].sizes, fresh_scan(&root).nodes[0].sizes);
+        tree.check_invariants(SizeMetric::Logical);
+        assert_eq!(tree.files(0), 1);
+        assert_eq!(tree.sizes(0), fresh_scan(&root).nodes[0].sizes);
         assert_eq!(tree.kinds.iter().map(|kind| kind.sizes.logical).sum::<u64>(), 12_000);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1075,8 +1178,8 @@ mod tests {
         let mut tree = scan(&root, &Progress::default()).unwrap();
         let sparse = tree.find_path(&sparse_path).unwrap();
         assert_eq!(tree.path(sparse), sparse_path);
-        assert_eq!(tree.nodes[sparse].sizes.logical, byte_length);
-        assert!(tree.nodes[sparse].sizes.allocated < byte_length);
+        assert_eq!(tree.sizes(sparse).logical, byte_length);
+        assert!(tree.sizes(sparse).allocated < byte_length);
         tree.sort_by_size(SizeMetric::Logical);
         assert_eq!(tree.children(0).next().unwrap(), sparse);
         assert!(crate::treemap::render(&tree, 0, 100, 100, SizeMetric::Logical, None).1.contains(sparse));

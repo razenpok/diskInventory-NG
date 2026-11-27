@@ -116,16 +116,16 @@ impl Renderer<'_> {
         let children: Vec<(usize, u64)> = self
             .tree
             .children(idx)
-            .map(|c| (c, self.tree.nodes[c].sizes.get(self.metric)))
+            .map(|c| (c, self.tree.size(c, self.metric)))
             .filter(|&(_, size)| size > 0)
             .collect();
 
         if children.is_empty() {
-            let mut color = match n.kind {
+            let mut color = match n.kind() {
                 NO_KIND => kinds::FOLDER,
                 k => self.tree.kinds[k as usize].color,
             };
-            if self.focused_kind.is_some_and(|kind| kind != n.kind) {
+            if self.focused_kind.is_some_and(|kind| kind != n.kind()) {
                 let luminance = (3 * u16::from(color[0]) + 6 * u16::from(color[1]) + u16::from(color[2])) / 10;
                 let value = 35 + (luminance / 5) as u8;
                 color = [value, value + 3, value + 8];

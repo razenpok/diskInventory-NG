@@ -83,7 +83,7 @@ impl Rows {
 }
 
 fn entry_row(tree: &Tree, idx: usize) -> Row {
-    Row { idx, sizes: tree.entry_sizes(idx), files: u64::from(tree.nodes[idx].files) }
+    Row { idx, sizes: tree.entry_sizes(idx), files: tree.files(idx) }
 }
 
 pub fn browse(
@@ -99,15 +99,14 @@ pub fn browse(
     let entries = tree.descendants(0).filter(|&idx| {
         let node = &tree.nodes[idx];
         node.is_dir() == (mode == BrowseMode::Folders)
-            && (node.is_dir() || kind.is_none_or(|kind| node.kind == kind))
+            && (node.is_dir() || kind.is_none_or(|kind| node.kind() == kind))
             && query.matches(tree, idx, &OnceCell::new())
     });
     if mode == BrowseMode::KindsByFolder {
         let mut by_parent = HashMap::<usize, (Sizes, u64)>::new();
         for idx in entries {
-            let node = &tree.nodes[idx];
-            let totals = by_parent.entry(node.parent().unwrap_or(0)).or_default();
-            totals.0 += node.sizes;
+            let totals = by_parent.entry(tree.nodes[idx].parent().unwrap_or(0)).or_default();
+            totals.0 += tree.sizes(idx);
             totals.1 += 1;
         }
         let mut rows: Vec<Row> = by_parent
@@ -122,7 +121,7 @@ pub fn browse(
     type Key = fn(&Tree, usize, SizeMetric) -> u64;
     let key: Option<Key> = match sort {
         SortBy::Size => Some(|tree, idx, metric| tree.entry_sizes(idx).get(metric)),
-        SortBy::Files => Some(|tree, idx, _| u64::from(tree.nodes[idx].files)),
+        SortBy::Files => Some(|tree, idx, _| tree.files(idx)),
         _ => None,
     };
     if let Some(key) = key {

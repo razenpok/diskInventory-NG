@@ -23,8 +23,7 @@ fn main() -> eframe::Result<()> {
             let path = std::path::PathBuf::from(args.get(1).expect("--scan-only <path>"));
             let start = std::time::Instant::now();
             let tree = scan::scan(&path, &scan::Progress::default()).expect("scan cancelled");
-            let root = &tree.nodes[0];
-            println!("{} bytes, {} files, {} nodes in {:.2?}", root.sizes.allocated, root.files, tree.nodes.len(), start.elapsed());
+            println!("{} bytes, {} files, {} nodes in {:.2?}", tree.sizes(0).allocated, tree.files(0), tree.nodes.len(), start.elapsed());
             if tree.unreadable_dirs > 0 {
                 eprintln!("Folders with read errors: {}. Totals may be incomplete.", tree.unreadable_dirs);
             }
@@ -44,7 +43,7 @@ fn main() -> eframe::Result<()> {
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.write_header().and_then(|mut w| w.write_image_data(&image.rgba)).expect("could not write PNG");
-            println!("{} files rendered to {}", tree.nodes[0].files, out.display());
+            println!("{} files rendered to {}", tree.files(0), out.display());
             return Ok(());
         }
         Some("--write-icon") => {
