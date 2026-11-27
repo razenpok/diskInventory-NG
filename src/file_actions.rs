@@ -75,8 +75,8 @@ impl Selection {
             .copied()
             .filter(|&idx| {
                 idx != 0
-                    && !std::iter::successors(tree.nodes[idx].parent, |&parent| {
-                        tree.nodes[parent].parent
+                    && !std::iter::successors(tree.nodes[idx].parent(), |&parent| {
+                        tree.nodes[parent].parent()
                     })
                     .any(|parent| parent != 0 && self.members.contains(&parent))
             })

@@ -65,7 +65,7 @@ pub fn browse(
         let mut by_parent = HashMap::<usize, (Sizes, u64)>::new();
         for idx in entries {
             let node = &tree.nodes[idx];
-            let totals = by_parent.entry(node.parent.unwrap_or(0)).or_default();
+            let totals = by_parent.entry(node.parent().unwrap_or(0)).or_default();
             totals.0 += node.sizes;
             totals.1 += 1;
         }

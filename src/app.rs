@@ -176,7 +176,7 @@ impl App {
         if self.rescan.is_some() || self.file_job.is_some() {
             return;
         }
-        let idx = if tree.nodes[idx].is_dir { idx } else { tree.nodes[idx].parent.unwrap_or(0) };
+        let idx = if tree.nodes[idx].is_dir { idx } else { tree.nodes[idx].parent().unwrap_or(0) };
         if idx == 0 {
             // The scan root itself: that is a full rescan.
             return self.start_scan(tree.path(0));
@@ -282,10 +282,10 @@ impl App {
 
     fn focus_selection(&mut self) {
         let (Some(tree), Some(idx)) = (&self.tree, self.selection.primary) else { return };
-        let mut parent = tree.nodes[idx].parent;
+        let mut parent = tree.nodes[idx].parent();
         while let Some(idx) = parent {
             self.expanded.insert(idx);
-            parent = tree.nodes[idx].parent;
+            parent = tree.nodes[idx].parent();
         }
         if !tree.is_ancestor(self.zoom, idx) {
             self.zoom = 0;
@@ -297,21 +297,21 @@ impl App {
         let (Some(tree), Some(sel)) = (&self.tree, self.selection.primary) else { return };
         // Zoom to the child of the current zoom root on the way to the selection.
         let mut target = sel;
-        while let Some(p) = tree.nodes[target].parent {
+        while let Some(p) = tree.nodes[target].parent() {
             if p == self.zoom {
                 break;
             }
             target = p;
         }
         if !tree.nodes[target].is_dir {
-            target = tree.nodes[target].parent.unwrap_or(0);
+            target = tree.nodes[target].parent().unwrap_or(0);
         }
         self.zoom = target;
     }
 
     fn zoom_out(&mut self) {
         if let Some(tree) = &self.tree
-            && let Some(p) = tree.nodes[self.zoom].parent {
+            && let Some(p) = tree.nodes[self.zoom].parent() {
                 self.zoom = p;
             }
     }
@@ -575,7 +575,7 @@ impl App {
         }
         if up
             && let (Some(t), Some(s)) = (&self.tree, self.selection.primary)
-                && let Some(p) = t.nodes[s].parent {
+                && let Some(p) = t.nodes[s].parent() {
                     self.select(p);
                 }
         if reveal && self.selection.primary.is_some() {
@@ -751,7 +751,7 @@ impl App {
                         }
                     });
                     let size = n.sizes.get(self.size_metric);
-                    let parent_size = n.parent.map(|p| tree.nodes[p].sizes.get(self.size_metric)).unwrap_or(size).max(1);
+                    let parent_size = n.parent().map(|p| tree.nodes[p].sizes.get(self.size_metric)).unwrap_or(size).max(1);
                     let pct = size as f32 / parent_size as f32;
                     let entry_size = tree.entry_sizes(idx).get(self.size_metric);
                     let size_label = ui.label(RichText::new(fmt_size(entry_size)).weak());
@@ -854,7 +854,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new(n.name.to_string_lossy()).strong()).truncate());
             ui.end_row();
             ui.label("Where");
-            let where_ = n.parent.map(|p| tree.path(p).display().to_string()).unwrap_or_default();
+            let where_ = n.parent().map(|p| tree.path(p).display().to_string()).unwrap_or_default();
             ui.add(egui::Label::new(where_).truncate());
             ui.end_row();
             ui.label("Kind");
@@ -951,7 +951,7 @@ impl App {
                     painter.rect_stroke(to_screen(r), 0.0, Stroke::new(1.0_f32, Color32::BLACK));
                     break;
                 }
-                match tree.nodes[s].parent {
+                match tree.nodes[s].parent() {
                     Some(p) => s = p,
                     None => break,
                 }
@@ -1098,7 +1098,7 @@ impl App {
                             if self.browse_details {
                                 metadata_cells(ui, row_h, node.details);
                             }
-                            let parent = tree.path(node.parent.unwrap_or(0));
+                            let parent = tree.path(node.parent().unwrap_or(0));
                             ui.add(egui::Label::new(parent.to_string_lossy()).truncate())
                                 .on_hover_text(parent.to_string_lossy());
                         });

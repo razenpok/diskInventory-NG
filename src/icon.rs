@@ -21,33 +21,35 @@ fn sample_tree() -> Tree {
             color: crate::kinds::color_for_rank(k),
         })
         .collect();
-    let node = |parent, size, is_dir, kind| Node {
-        name: Default::default(),
-        parent,
-        children: Vec::new(),
-        sizes: Sizes { allocated: size, logical: size },
-        is_dir,
-        is_regular: !is_dir,
-        read_error: false,
-        kind,
-        files: 0,
-        mtime: 0,
-        details: None,
+    let node = |parent, size, is_dir, kind| {
+        let mut node = Node::default();
+        if let Some(parent) = parent {
+            node.set_parent(parent);
+        }
+        node.sizes = Sizes { allocated: size, logical: size };
+        node.is_dir = is_dir;
+        node.is_regular = !is_dir;
+        node.kind = kind;
+        node
     };
     let mut nodes = vec![node(None, 0, true, NO_KIND)];
+    let mut folders = Vec::new();
     for files in SAMPLE {
         let dir = nodes.len();
         nodes.push(node(Some(0), 0, true, NO_KIND));
-        nodes[0].children.push(dir);
+        folders.push(dir);
+        let mut children = Vec::new();
         for &(size, kind) in *files {
             let f = nodes.len();
             nodes.push(node(Some(dir), size, false, kind));
-            nodes[dir].children.push(f);
+            children.push(f);
             nodes[dir].sizes += Sizes { allocated: size, logical: size };
         }
+        nodes[dir].children = children.into_boxed_slice();
         let sizes = nodes[dir].sizes;
         nodes[0].sizes += sizes;
     }
+    nodes[0].children = folders.into_boxed_slice();
     let mut tree = Tree::new(nodes, kinds, 0);
     tree.sort_by_size(SizeMetric::Allocated);
     tree
