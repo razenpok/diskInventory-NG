@@ -46,7 +46,7 @@ fn sample_tree() -> Tree {
         let sizes = nodes[dir].sizes;
         nodes[0].sizes += sizes;
     }
-    let mut tree = Tree { nodes, kinds, unreadable_dirs: 0 };
+    let mut tree = Tree::new(nodes, kinds, 0);
     tree.sort_by_size(SizeMetric::Allocated);
     tree
 }

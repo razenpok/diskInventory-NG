@@ -91,9 +91,22 @@ pub struct Tree {
     /// Sorted by total size, largest first.
     pub kinds: Vec<KindStat>,
     pub unreadable_dirs: u64,
+    hard_links: HashMap<usize, HardLink>,
+}
+
+type FileId = (u64, u64);
+
+#[derive(Clone, Copy)]
+struct HardLink {
+    id: FileId,
+    sizes: Sizes,
 }
 
 impl Tree {
+    pub(crate) fn new(nodes: Vec<Node>, kinds: Vec<KindStat>, unreadable_dirs: u64) -> Self {
+        Self { nodes, kinds, unreadable_dirs, hard_links: HashMap::new() }
+    }
+
     pub fn path(&self, mut idx: usize) -> PathBuf {
         let mut parts = Vec::new();
         loop {
@@ -138,7 +151,7 @@ impl Tree {
     pub fn remove(&mut self, idx: usize, metric: SizeMetric) {
         let Some(parent) = self.nodes[idx].parent else { return };
         let (sizes, files) = (self.nodes[idx].sizes, self.nodes[idx].files);
-        self.subtract_stats(vec![idx]);
+        let removed_links = self.subtract_stats(vec![idx]);
 
         self.nodes[parent].children.retain(|&c| c != idx);
         let mut p = Some(parent);
@@ -148,9 +161,13 @@ impl Tree {
             sort_children(&mut self.nodes, i, metric);
             p = self.nodes[i].parent;
         }
+        if removed_links {
+            self.rebalance_hard_links(metric);
+        }
     }
 
-    fn subtract_stats(&mut self, mut stack: Vec<usize>) {
+    fn subtract_stats(&mut self, mut stack: Vec<usize>) -> bool {
+        let mut removed_links = false;
         while let Some(i) = stack.pop() {
             let n = &self.nodes[i];
             self.unreadable_dirs -= u64::from(n.read_error);
@@ -158,8 +175,45 @@ impl Tree {
                 let k = &mut self.kinds[n.kind as usize];
                 k.sizes -= n.sizes;
                 k.count -= 1;
+                removed_links |= self.hard_links.remove(&i).is_some();
             }
             stack.extend_from_slice(&n.children);
+        }
+        removed_links
+    }
+
+    // Keep one accounting entry per inode. Moving the charge to another path
+    // also updates the totals for that path's folders and extension.
+    fn rebalance_hard_links(&mut self, metric: SizeMetric) {
+        let mut owners = HashMap::<FileId, usize>::new();
+        for (&idx, link) in &self.hard_links {
+            let owner = owners.entry(link.id).or_insert(idx);
+            *owner = (*owner).min(idx);
+        }
+
+        let mut changed_folders = HashSet::new();
+        for (&idx, link) in &self.hard_links {
+            let credited = if owners[&link.id] == idx { link.sizes } else { Sizes::default() };
+            let node = &mut self.nodes[idx];
+            let previous = node.sizes;
+            if credited == previous {
+                continue;
+            }
+            node.sizes = credited;
+            let kind = &mut self.kinds[node.kind as usize];
+            kind.sizes -= previous;
+            kind.sizes += credited;
+            let mut parent = node.parent;
+            while let Some(idx) = parent {
+                let folder = &mut self.nodes[idx];
+                folder.sizes -= previous;
+                folder.sizes += credited;
+                changed_folders.insert(idx);
+                parent = folder.parent;
+            }
+        }
+        for idx in changed_folders {
+            sort_children(&mut self.nodes, idx, metric);
         }
     }
 
@@ -171,7 +225,7 @@ impl Tree {
 
     /// Updates a directory, retaining the indices of the nodes outside it.
     pub fn replace_subtree(&mut self, idx: usize, sub: Tree, metric: SizeMetric) {
-        self.subtract_stats(self.nodes[idx].children.clone());
+        let removed_links = self.subtract_stats(self.nodes[idx].children.clone());
         self.unreadable_dirs -= u64::from(self.nodes[idx].read_error);
         self.unreadable_dirs += sub.unreadable_dirs;
 
@@ -234,6 +288,19 @@ impl Tree {
             p = n.parent;
             sort_children(&mut self.nodes, i, metric);
         }
+
+        let fresh_links: HashMap<_, _> = sub.hard_links.values().map(|link| (link.id, link.sizes)).collect();
+        if !fresh_links.is_empty() {
+            for link in self.hard_links.values_mut() {
+                if let Some(&sizes) = fresh_links.get(&link.id) {
+                    link.sizes = sizes;
+                }
+            }
+            self.hard_links.extend(sub.hard_links.into_iter().map(|(id, link)| (offset + id, link)));
+        }
+        if removed_links || !fresh_links.is_empty() {
+            self.rebalance_hard_links(metric);
+        }
     }
 }
 
@@ -259,7 +326,7 @@ pub struct Progress {
 /// Result of scanning one directory entry, before it is flattened into the
 /// arena. Built in parallel, one task per directory.
 enum Entry {
-    File { name: OsString, sizes: Sizes, mtime: i64 },
+    File { name: OsString, sizes: Sizes, mtime: i64, link: Option<FileId> },
     Dir { name: OsString, mtime: i64, contents: Directory },
 }
 
@@ -270,7 +337,7 @@ struct Directory {
 }
 
 struct Walker<'a> {
-    seen_inodes: Mutex<HashSet<(u64, u64)>>,
+    seen_inodes: Mutex<HashSet<FileId>>,
     scope: platform::ScanScope,
     progress: &'a Progress,
 }
@@ -314,14 +381,13 @@ impl Walker<'_> {
                     dirs.push((name, platform::mtime(&md), child_path));
                 }
             } else {
-                // Count hard-linked files only once.
-                let sizes = match platform::hard_link_id(&md) {
-                    Some(id) if !self.seen_inodes.lock().unwrap().insert(id) => Sizes::default(),
-                    _ => Sizes { allocated: platform::disk_size(&md), logical: md.len() },
-                };
+                let link = platform::hard_link_id(&md);
+                let sizes = Sizes { allocated: platform::disk_size(&md), logical: md.len() };
                 count += 1;
-                bytes += sizes.allocated;
-                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md) });
+                if link.is_none_or(|id| self.seen_inodes.lock().unwrap().insert(id)) {
+                    bytes += sizes.allocated;
+                }
+                files.push(Entry::File { name, sizes, mtime: platform::mtime(&md), link });
             }
         }
         self.progress.files.fetch_add(count, Ordering::Relaxed);
@@ -337,10 +403,13 @@ impl Walker<'_> {
     }
 }
 
+#[derive(Default)]
 struct Scanner {
     nodes: Vec<Node>,
     kind_map: HashMap<String, u32>,
     kinds: Vec<KindStat>,
+    hard_links: HashMap<usize, HardLink>,
+    credited_links: HashSet<FileId>,
 }
 
 /// Scans `root` recursively, using all CPU cores. Returns `None` if cancelled.
@@ -357,7 +426,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
         return None;
     }
 
-    let mut s = Scanner { nodes: Vec::new(), kind_map: HashMap::new(), kinds: Vec::new() };
+    let mut s = Scanner::default();
     s.nodes.push(Node {
         name: root.as_os_str().to_owned(),
         parent: None,
@@ -395,7 +464,13 @@ impl Scanner {
         for entry in entries {
             let child = self.nodes.len();
             match entry {
-                Entry::File { name, sizes, mtime } => {
+                Entry::File { name, mut sizes, mtime, link } => {
+                    if let Some(id) = link {
+                        self.hard_links.insert(child, HardLink { id, sizes });
+                        if !self.credited_links.insert(id) {
+                            sizes = Sizes::default();
+                        }
+                    }
                     let kind = self.kind_for(&name.to_string_lossy());
                     let k = &mut self.kinds[kind as usize];
                     k.sizes += sizes;
@@ -461,7 +536,7 @@ impl Scanner {
             k.color = crate::kinds::color_for_rank(rank);
         }
 
-        Tree { nodes: self.nodes, kinds, unreadable_dirs }
+        Tree { nodes: self.nodes, kinds, unreadable_dirs, hard_links: self.hard_links }
     }
 }
 
@@ -520,6 +595,40 @@ mod tests {
         assert!(tree.nodes[0].read_error);
         assert_eq!(tree.unreadable_dirs, 1);
         assert_eq!(progress.unreadable_dirs.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_hard_link_charges_across_folders() {
+        let root = std::env::temp_dir().join(format!("dinv-links-test-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let first = a.join("original.txt");
+        let second = b.join("alias.bin");
+        write(&first, 4096);
+        fs::hard_link(&first, &second).unwrap();
+
+        let fresh_scan = |path: &Path| scan(path, &Progress::default()).unwrap();
+        let mut tree = fresh_scan(&root);
+        assert_eq!(tree.nodes[0].sizes.logical, 4096);
+        assert_eq!(tree.nodes[0].files, 2);
+        let a_idx = tree.find_path(&a).unwrap();
+        write(&second, 12_000);
+        tree.replace_subtree(a_idx, fresh_scan(&a), SizeMetric::Logical);
+        assert_eq!(tree.nodes[0].sizes, fresh_scan(&root).nodes[0].sizes);
+
+        let credited = [first, second].into_iter().find(|path| {
+            tree.nodes[tree.find_path(path).unwrap()].sizes.logical > 0
+        }).unwrap();
+        let credited_idx = tree.find_path(&credited).unwrap();
+        fs::remove_file(credited).unwrap();
+        tree.remove(credited_idx, SizeMetric::Logical);
+        assert_eq!(tree.nodes[0].files, 1);
+        assert_eq!(tree.nodes[0].sizes, fresh_scan(&root).nodes[0].sizes);
+        assert_eq!(tree.kinds.iter().map(|kind| kind.sizes.logical).sum::<u64>(), 12_000);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
