@@ -38,14 +38,16 @@ downloads, caches and VM images jump right out.
 - **Fast** — scans directories in parallel on all CPU cores
   (≈1.4 million entries in under 7 seconds on an Apple Silicon Mac, warm cache).
 - **File kinds** — every extension with its total size and file count,
-  coloured like the treemap. Click one to list its files.
+  coloured like the treemap. Click one to list its files or export all kinds to CSV.
+- **Size metrics** — switch between on-disk and logical sizes in the toolbar.
+- **Scan coverage** — the results show how many folders had read errors.
 - **Selection list** — the largest files, filterable by kind and searchable by name.
 - **Inspector** — size, share of the total, file count, kind and age of the selection.
 - **Zoom** into any folder (double-click or <kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↓</kbd>) and back out (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↑</kbd>).
 - **Act on it** — show in Finder / Explorer / your file manager (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>R</kbd>), Open, or Move to Trash (Recycle Bin on Windows);
   the view updates instantly without a rescan.
 - **Rescan just one folder** after cleaning up (right-click → *Rescan This Folder*),
-  in the background, instead of rescanning the whole disk.
+  in the background. Rescans preserve selection, zoom and expanded folders where possible.
 - **Volume list** on launch that follows disks as they are mounted and unmounted.
 - Counts hard links once and doesn't wander into other volumes.
 
@@ -130,8 +132,9 @@ cargo run --release -- --scan-only ~/Library
 | [`src/kinds.rs`](src/kinds.rs) | File kind colour palette |
 | [`scripts/`](scripts) | Packaging: `.app` + DMG, Linux tarball + AppImage, Windows zip |
 
-On macOS and Linux, sizes are *allocated* sizes on disk (blocks × 512), like Finder's
-"on disk" figure; on Windows they are file sizes.
+On macOS and Linux, the default size is allocated bytes on disk (blocks × 512).
+Logical size is the file's reported length in bytes. On Windows both metrics
+currently show the file's reported length.
 
 ## 🙏 Acknowledgements
 

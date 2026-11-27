@@ -2,7 +2,7 @@
 //! a synchronized selection — modelled after Disk Inventory X.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 
 use crate::platform::{self, CMD, REVEAL_LABEL};
-use crate::scan::{self, Progress, Tree, NO_KIND};
+use crate::scan::{self, Progress, SizeMetric, Tree, NO_KIND};
 use crate::treemap::{self, Layout};
 use crate::volumes::{self, Volume};
 
@@ -57,11 +57,23 @@ struct Rescan {
     rx: Receiver<Option<Tree>>,
 }
 
+struct ViewState {
+    zoom: PathBuf,
+    selected: Option<PathBuf>,
+    expanded: Vec<PathBuf>,
+    kind_filter: Option<String>,
+}
+
+fn surviving_path(tree: &Tree, path: &Path) -> Option<usize> {
+    path.ancestors().find_map(|ancestor| tree.find_path(ancestor))
+}
+
 pub struct App {
     screen: Screen,
     tree: Option<Tree>,
     /// Bumped whenever the tree changes, to invalidate caches.
     generation: u64,
+    size_metric: SizeMetric,
     zoom: usize,
     selected: Option<usize>,
     hovered: Option<usize>,
@@ -86,6 +98,7 @@ impl App {
             screen: Screen::Start,
             tree: None,
             generation: 0,
+            size_metric: SizeMetric::default(),
             zoom: 0,
             selected: None,
             hovered: None,
@@ -110,6 +123,10 @@ impl App {
     }
 
     fn start_scan(&mut self, path: PathBuf) {
+        self.confirm_trash = None;
+        if let Some(rescan) = self.rescan.take() {
+            rescan.progress.cancel.store(true, Ordering::Relaxed);
+        }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
         let (p, prog) = (path.clone(), progress.clone());
@@ -131,6 +148,7 @@ impl App {
             // The scan root itself: that is a full rescan.
             return self.start_scan(tree.path(0));
         }
+        self.confirm_trash = None;
         let path = tree.path(idx);
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
@@ -153,34 +171,54 @@ impl App {
         };
         let idx = r.idx;
         self.rescan = None;
+        let view = self.view_state();
         let (Some(sub), Some(tree)) = (result, &mut self.tree) else { return };
-
-        // Selection and zoom inside the folder point at nodes being replaced.
-        let inside = |i: usize| i != idx && tree.is_ancestor(idx, i);
-        let selection_inside = self.selected.is_some_and(inside);
-        let zoom_inside = inside(self.zoom);
-        tree.replace_subtree(idx, sub);
-        if selection_inside {
-            self.selected = Some(idx);
-        }
-        if zoom_inside {
-            self.zoom = idx;
-        }
+        tree.replace_subtree(idx, sub, self.size_metric);
+        self.restore_view(view);
+        self.hovered = None;
         self.generation += 1;
     }
 
-    fn set_tree(&mut self, tree: Tree) {
-        // A pending folder rescan refers to the old tree.
-        self.rescan = None;
+    fn set_tree(&mut self, mut tree: Tree) {
+        let view = self.tree.as_ref()
+            .filter(|previous| previous.path(0) == tree.path(0))
+            .and_then(|_| self.view_state());
+        if self.size_metric != SizeMetric::Allocated {
+            tree.sort_by_size(self.size_metric);
+        }
         self.tree = Some(tree);
+        self.restore_view(view);
+        self.hovered = None;
         self.generation += 1;
+        self.treemap = None;
+        self.list = None;
+        self.screen = Screen::Main;
+    }
+
+    fn view_state(&self) -> Option<ViewState> {
+        let tree = self.tree.as_ref()?;
+        Some(ViewState {
+            zoom: tree.path(self.zoom),
+            selected: self.selected.map(|idx| tree.path(idx)),
+            expanded: self.expanded.iter().map(|&idx| tree.path(idx)).collect(),
+            kind_filter: self.kind_filter.map(|idx| tree.kinds[idx as usize].name.clone()),
+        })
+    }
+
+    fn restore_view(&mut self, view: Option<ViewState>) {
         self.zoom = 0;
         self.selected = None;
         self.expanded = HashSet::from([0]);
         self.kind_filter = None;
-        self.treemap = None;
-        self.list = None;
-        self.screen = Screen::Main;
+        self.scroll_to_selection = false;
+
+        let (Some(view), Some(tree)) = (view, &self.tree) else { return };
+        self.zoom = surviving_path(tree, &view.zoom).unwrap_or(0);
+        self.selected = view.selected.as_deref().and_then(|path| surviving_path(tree, path));
+        self.expanded = view.expanded.iter().filter_map(|path| tree.find_path(path)).collect();
+        self.kind_filter = view.kind_filter.and_then(|name| {
+            tree.kinds.iter().position(|kind| kind.name == name && kind.count > 0).map(|idx| idx as u32)
+        });
     }
 
     fn select(&mut self, idx: usize) {
@@ -234,6 +272,9 @@ impl App {
 
     fn trash(&mut self, idx: usize) {
         let Some(tree) = &mut self.tree else { return };
+        if self.rescan.is_some() {
+            return;
+        }
         if let Err(e) = trash::delete(tree.path(idx)) {
             self.error = Some(format!("Could not move to Trash: {e}"));
             return;
@@ -242,7 +283,9 @@ impl App {
         if tree.is_ancestor(idx, self.zoom) {
             self.zoom = parent;
         }
-        tree.remove(idx);
+        tree.remove(idx, self.size_metric);
+        self.expanded.retain(|&child| !tree.is_ancestor(idx, child));
+        self.hovered = None;
         self.selected = Some(parent);
         self.generation += 1;
     }
@@ -339,6 +382,7 @@ impl App {
                     fmt_size(progress.bytes.load(Ordering::Relaxed)),
                     started.elapsed().as_secs_f32()
                 ));
+                show_read_errors(ui, progress.unreadable_dirs.load(Ordering::Relaxed));
                 let current = progress.current.lock().map(|s| s.clone()).unwrap_or_default();
                 ui.add(egui::Label::new(RichText::new(current).weak().small()).truncate());
                 ui.add_space(10.0);
@@ -402,8 +446,9 @@ impl App {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
+        let previous_metric = self.size_metric;
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let has_sel = self.selected.is_some();
                 if ui.button("⏏ Volumes").clicked() {
                     self.screen = Screen::Start;
@@ -423,14 +468,26 @@ impl App {
                 if ui.add_enabled(has_sel, egui::Button::new(REVEAL_LABEL)).on_hover_text(format!("{CMD}R")).clicked() {
                     self.reveal(self.selected.unwrap());
                 }
-                if ui.add_enabled(has_sel, egui::Button::new("🗑 Move to Trash")).clicked() {
+                if ui.add_enabled(has_sel && self.rescan.is_none(), egui::Button::new("🗑 Move to Trash")).clicked() {
                     self.confirm_trash = self.selected;
                 }
                 ui.separator();
+                egui::ComboBox::from_id_salt("size_metric")
+                    .selected_text(self.size_metric.label())
+                    .show_ui(ui, |ui| {
+                        for metric in [SizeMetric::Allocated, SizeMetric::Logical] {
+                            ui.selectable_value(&mut self.size_metric, metric, metric.label());
+                        }
+                    })
+                    .response.on_hover_text("Size used to sort files and draw the treemap");
                 ui.toggle_value(&mut self.show_list, "Selection List");
                 ui.toggle_value(&mut self.show_inspector, "Inspector");
             });
         });
+        if self.size_metric != previous_metric && let Some(tree) = &mut self.tree {
+            tree.sort_by_size(self.size_metric);
+            self.generation += 1;
+        }
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -438,7 +495,8 @@ impl App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let root = &tree.nodes[0];
-                ui.label(format!("{} — {} in {} files", tree.path(0).display(), fmt_size(root.size), root.files));
+                ui.label(format!("{} — {} in {} files", tree.path(0).display(), fmt_size(root.sizes.get(self.size_metric)), root.files));
+                show_read_errors(ui, tree.unreadable_dirs);
                 if let Some(r) = &self.rescan {
                     ui.separator();
                     ui.spinner();
@@ -451,7 +509,7 @@ impl App {
                 if let Some(h) = self.hovered.or(self.selected) {
                     ui.separator();
                     ui.add(
-                        egui::Label::new(format!("{}  ({})", tree.path(h).display(), fmt_size(tree.nodes[h].size)))
+                        egui::Label::new(format!("{}  ({})", tree.path(h).display(), fmt_size(tree.nodes[h].sizes.get(self.size_metric))))
                             .truncate(),
                     );
                 }
@@ -508,10 +566,12 @@ impl App {
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     ui.painter().rect_filled(r, 2.0, color);
-                    let name = if idx == 0 { tree.path(0).display().to_string() } else { n.name.clone() };
-                    let resp = ui.selectable_label(self.selected == Some(idx), name);
+                    let resp = ui.selectable_label(self.selected == Some(idx), n.name.to_string_lossy());
                     if rescanning == Some(idx) {
                         ui.spinner();
+                    }
+                    if n.read_error {
+                        ui.label("Read error").on_hover_text("Some or all of this folder could not be scanned");
                     }
                     if resp.clicked() {
                         clicked = Some(idx);
@@ -527,9 +587,10 @@ impl App {
                             action = Some((a, idx));
                         }
                     });
-                    let parent_size = n.parent.map(|p| tree.nodes[p].size).unwrap_or(n.size).max(1);
-                    let pct = n.size as f32 / parent_size as f32;
-                    ui.label(RichText::new(fmt_size(n.size)).weak());
+                    let size = n.sizes.get(self.size_metric);
+                    let parent_size = n.parent.map(|p| tree.nodes[p].sizes.get(self.size_metric)).unwrap_or(size).max(1);
+                    let pct = size as f32 / parent_size as f32;
+                    ui.label(RichText::new(fmt_size(size)).weak());
                     ui.add(egui::ProgressBar::new(pct).desired_width(50.0).desired_height(8.0));
                 });
             }
@@ -560,7 +621,19 @@ impl App {
         let selected_kind = self.selected.map(|s| tree.nodes[s].kind);
         let inspector_h = if self.show_inspector { 230.0 } else { 0.0 };
 
-        ui.heading("File Kinds");
+        let export = ui.horizontal_wrapped(|ui| {
+            ui.heading("File Kinds");
+            ui.add_enabled(tree.nodes[0].files > 0, egui::Button::new("Export CSV…")).clicked()
+        }).inner;
+        if export
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("CSV", &["csv"])
+                .set_file_name("file-kinds.csv")
+                .save_file()
+            && let Err(error) = crate::kinds::export_csv(&path, &tree.kinds, self.size_metric)
+        {
+            self.error = Some(format!("Could not export {}: {error}", path.display()));
+        }
         let mut pick = None;
         ScrollArea::vertical()
             .max_height((ui.available_height() - inspector_h).max(100.0))
@@ -569,20 +642,17 @@ impl App {
                 egui::Grid::new("kinds_grid").striped(true).num_columns(4).show(ui, |ui| {
                     ui.label("");
                     ui.strong("Kind");
-                    ui.strong("Size");
+                    ui.strong(self.size_metric.label());
                     ui.strong("Files");
                     ui.end_row();
-                    for (k, kind) in tree.kinds.iter().enumerate() {
-                        if kind.count == 0 {
-                            continue;
-                        }
+                    for (k, kind) in crate::kinds::sorted(&tree.kinds, self.size_metric) {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
                         ui.painter().rect_filled(r, 2.0, rgb(kind.color));
                         let highlighted = selected_kind == Some(k as u32) || self.kind_filter == Some(k as u32);
                         if ui.selectable_label(highlighted, &kind.name).clicked() {
                             pick = Some(k as u32);
                         }
-                        ui.label(fmt_size(kind.size));
+                        ui.label(fmt_size(kind.sizes.get(self.size_metric)));
                         ui.label(kind.count.to_string());
                         ui.end_row();
                     }
@@ -607,10 +677,10 @@ impl App {
             return;
         };
         let n = &tree.nodes[sel];
-        let total = tree.nodes[0].size.max(1);
+        let total = tree.nodes[0].sizes.get(self.size_metric).max(1);
         egui::Grid::new("inspector").num_columns(2).show(ui, |ui| {
             ui.label("Name");
-            ui.add(egui::Label::new(RichText::new(&n.name).strong()).truncate());
+            ui.add(egui::Label::new(RichText::new(n.name.to_string_lossy()).strong()).truncate());
             ui.end_row();
             ui.label("Where");
             let where_ = n.parent.map(|p| tree.path(p).display().to_string()).unwrap_or_default();
@@ -619,11 +689,14 @@ impl App {
             ui.label("Kind");
             ui.label(tree.kind_name(sel));
             ui.end_row();
-            ui.label("Size");
-            ui.label(format!("{} ({} bytes)", fmt_size(n.size), n.size));
-            ui.end_row();
+            for metric in [SizeMetric::Allocated, SizeMetric::Logical] {
+                let size = n.sizes.get(metric);
+                ui.label(metric.label());
+                ui.label(format!("{} ({} bytes)", fmt_size(size), size));
+                ui.end_row();
+            }
             ui.label("Share");
-            ui.label(format!("{:.2} % of total", n.size as f64 * 100.0 / total as f64));
+            ui.label(format!("{:.2} % of total", n.sizes.get(self.size_metric) as f64 * 100.0 / total as f64));
             ui.end_row();
             if n.is_dir {
                 ui.label("Files");
@@ -656,7 +729,7 @@ impl App {
             .as_ref()
             .is_none_or(|c| c.size != size || c.root != self.zoom || c.generation != self.generation);
         if stale {
-            let (img, layout) = treemap::render(tree, self.zoom, size[0], size[1]);
+            let (img, layout) = treemap::render(tree, self.zoom, size[0], size[1], self.size_metric);
             let image = ColorImage::from_rgba_unmultiplied(size, &img.rgba);
             match &mut self.treemap {
                 Some(c) if c.size == size => {
@@ -717,8 +790,8 @@ impl App {
         });
         if let Some(h) = self.hovered {
             resp.clone().on_hover_ui_at_pointer(|ui| {
-                ui.strong(&tree.nodes[h].name);
-                ui.label(format!("{} — {}", fmt_size(tree.nodes[h].size), tree.kind_name(h)));
+                ui.strong(tree.nodes[h].name.to_string_lossy());
+                ui.label(format!("{} — {}", fmt_size(tree.nodes[h].sizes.get(self.size_metric)), tree.kind_name(h)));
             });
         }
 
@@ -770,12 +843,12 @@ impl App {
                         if key.0.is_some_and(|k| k != n.kind) {
                             continue;
                         }
-                        if !key.1.is_empty() && !n.name.to_lowercase().contains(&key.1) {
+                        if !key.1.is_empty() && !n.name.to_string_lossy().to_lowercase().contains(&key.1) {
                             continue;
                         }
                         all.push(i);
                     }
-                    all.sort_by(|&a, &b| tree.nodes[b].size.cmp(&tree.nodes[a].size));
+                    all.sort_by_key(|&idx| std::cmp::Reverse(tree.nodes[idx].sizes.get(self.size_metric)));
                     let total = all.len();
                     all.truncate(MAX_LIST);
                     self.list = Some(ListCache { key, items: all, total });
@@ -792,8 +865,8 @@ impl App {
                     for &i in &list.items[range] {
                         ui.horizontal(|ui| {
                             let n = &tree.nodes[i];
-                            ui.label(RichText::new(fmt_size(n.size)).monospace());
-                            if ui.selectable_label(self.selected == Some(i), &n.name).clicked() {
+                            ui.label(RichText::new(fmt_size(n.sizes.get(self.size_metric))).monospace());
+                            if ui.selectable_label(self.selected == Some(i), n.name.to_string_lossy()).clicked() {
                                 clicked = Some(i);
                             }
                             ui.label(RichText::new(tree.path(n.parent.unwrap_or(0)).display().to_string()).weak());
@@ -862,7 +935,7 @@ fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool) -> Option<MenuAction> {
         ("Open", MenuAction::Open, true),
         ("Zoom In", MenuAction::ZoomIn, true),
         ("Rescan This Folder", MenuAction::Rescan, !rescan_busy),
-        ("Move to Trash…", MenuAction::Trash, true),
+        ("Move to Trash…", MenuAction::Trash, !rescan_busy),
     ] {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             action = Some(a);
@@ -870,6 +943,13 @@ fn menu_actions(ui: &mut egui::Ui, rescan_busy: bool) -> Option<MenuAction> {
         }
     }
     action
+}
+
+fn show_read_errors(ui: &mut egui::Ui, count: u64) {
+    if count > 0 {
+        ui.label(format!("Folders with read errors: {count}"))
+            .on_hover_text("Totals may be incomplete. On macOS, protected folders can require Full Disk Access.");
+    }
 }
 
 fn fmt_age(mtime: i64) -> String {
@@ -890,5 +970,49 @@ impl eframe::App for App {
             Screen::Scanning { .. } => self.scanning_screen(ctx),
             Screen::Main => self.main_screen(ctx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn rescans_restore_paths_and_kind_after_indices_change() {
+        let root = std::env::temp_dir().join(format!("dinv-view-test-{}", std::process::id()));
+        let folder = root.join("folder");
+        let selected = folder.join("selected.txt");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&selected, b"selection").unwrap();
+
+        let scan = |path: &Path| scan::scan(path, &Progress::default()).unwrap();
+        let mut app = App::new(None);
+        app.set_tree(scan(&root));
+        let tree = app.tree.as_ref().unwrap();
+        let original_selected = tree.find_path(&selected).unwrap();
+        app.zoom = tree.find_path(&folder).unwrap();
+        app.kind_filter = Some(tree.nodes[original_selected].kind);
+        app.select(original_selected);
+
+        fs::write(root.join("large.bin"), vec![1; 16_384]).unwrap();
+        app.set_tree(scan(&root));
+        let tree = app.tree.as_ref().unwrap();
+        let updated_selected = app.selected.unwrap();
+        assert_ne!(original_selected, updated_selected);
+        assert_eq!(tree.path(updated_selected), selected);
+        assert_eq!(tree.path(app.zoom), folder);
+        assert!(app.expanded.contains(&app.zoom));
+        assert_eq!(tree.kinds[app.kind_filter.unwrap() as usize].name, ".txt");
+
+        fs::remove_file(&selected).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Some(scan(&folder))).unwrap();
+        app.rescan = Some(Rescan { idx: app.zoom, path: folder.clone(), progress: Arc::default(), rx });
+        app.poll_rescan(&egui::Context::default());
+        let tree = app.tree.as_ref().unwrap();
+        assert_eq!(tree.path(app.selected.unwrap()), folder);
+        assert!(app.kind_filter.is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 }

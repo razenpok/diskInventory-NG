@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::scan::{Tree, NO_KIND};
+use crate::scan::{SizeMetric, Tree, NO_KIND};
 
 /// `[x0, y0, x1, y1]` in image pixels.
 pub type Rect = [f32; 4];
@@ -36,9 +36,11 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-pub fn render(tree: &Tree, root: usize, width: usize, height: usize) -> (Image, Layout) {
+/// Renders a tree whose children are sorted by `metric`.
+pub fn render(tree: &Tree, root: usize, width: usize, height: usize, metric: SizeMetric) -> (Image, Layout) {
     let mut r = Renderer {
         tree,
+        metric,
         img: Image { width, height, rgba: vec![0; width * height * 4] },
         layout: Layout { rects: HashMap::new(), leaves: Vec::new() },
         light: {
@@ -53,6 +55,7 @@ pub fn render(tree: &Tree, root: usize, width: usize, height: usize) -> (Image, 
 
 struct Renderer<'a> {
     tree: &'a Tree,
+    metric: SizeMetric,
     img: Image,
     layout: Layout,
     light: [f32; 3],
@@ -74,7 +77,7 @@ impl Renderer<'_> {
         let children: Vec<(usize, u64)> = n
             .children
             .iter()
-            .map(|&c| (c, self.tree.nodes[c].size))
+            .map(|&c| (c, self.tree.nodes[c].sizes.get(self.metric)))
             .filter(|&(_, size)| size > 0)
             .collect();
 

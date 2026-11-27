@@ -2,6 +2,8 @@
 //! keyboard shortcut labels.
 
 use std::fs::Metadata;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -26,10 +28,49 @@ pub const SKIP_DIRS: &[&str] = &[];
 #[cfg(not(any(target_os = "macos", windows)))]
 pub const SKIP_DIRS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 
+/// Filesystems that belong to a scan. The macOS startup hierarchy can span the
+/// System and Data volumes. SKIP_DIRS excludes the second path to Data itself.
+pub struct ScanScope {
+    #[cfg(unix)]
+    root_device: Option<u64>,
+    #[cfg(target_os = "macos")]
+    data_device: Option<u64>,
+}
+
+impl ScanScope {
+    pub fn new(_root: &Path, _metadata: Option<&Metadata>) -> Self {
+        Self {
+            #[cfg(unix)]
+            root_device: _metadata.map(MetadataExt::dev),
+            #[cfg(target_os = "macos")]
+            data_device: (_root == Path::new("/"))
+                .then(|| std::fs::metadata("/System/Volumes/Data").ok())
+                .flatten()
+                .map(|metadata| metadata.dev()),
+        }
+    }
+
+    pub fn contains(&self, _metadata: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let device = _metadata.dev();
+            if self.root_device.is_none_or(|root| root == device) {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            if self.data_device == Some(device) {
+                return true;
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        true
+    }
+}
+
 /// Space the file occupies on disk.
 #[cfg(unix)]
 pub fn disk_size(md: &Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     md.blocks() * 512
 }
 #[cfg(not(unix))]
@@ -40,7 +81,6 @@ pub fn disk_size(md: &Metadata) -> u64 {
 /// Identity of a file with several hard links, so it is counted only once.
 #[cfg(unix)]
 pub fn hard_link_id(md: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     (md.nlink() > 1).then(|| (md.dev(), md.ino()))
 }
 #[cfg(not(unix))]
@@ -93,4 +133,14 @@ pub fn open(path: &Path) {
     let _ = Command::new("explorer").arg(path).spawn();
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn startup_scope_includes_users_and_excludes_dev() {
+    let root = Path::new("/");
+    let root_metadata = std::fs::metadata(root).unwrap();
+    let scope = ScanScope::new(root, Some(&root_metadata));
+    assert!(scope.contains(&std::fs::metadata("/Users").unwrap()));
+    assert!(!scope.contains(&std::fs::metadata("/dev").unwrap()));
 }

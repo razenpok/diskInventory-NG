@@ -20,7 +20,10 @@ fn main() -> eframe::Result<()> {
             let start = std::time::Instant::now();
             let tree = scan::scan(&path, &scan::Progress::default()).expect("scan cancelled");
             let root = &tree.nodes[0];
-            println!("{} bytes, {} files, {} nodes in {:.2?}", root.size, root.files, tree.nodes.len(), start.elapsed());
+            println!("{} bytes, {} files, {} nodes in {:.2?}", root.sizes.allocated, root.files, tree.nodes.len(), start.elapsed());
+            if tree.unreadable_dirs > 0 {
+                eprintln!("Folders with read errors: {}. Totals may be incomplete.", tree.unreadable_dirs);
+            }
             return Ok(());
         }
         Some("--write-icon") => {

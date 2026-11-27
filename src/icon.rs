@@ -1,7 +1,7 @@
 //! Procedurally drawn application icon: an isometric, extruded cushion
 //! treemap — a nod to the 3D treemap icon of Disk Inventory X.
 
-use crate::scan::{KindStat, Node, Tree, NO_KIND};
+use crate::scan::{KindStat, Node, SizeMetric, Sizes, Tree, NO_KIND};
 use crate::treemap;
 
 /// A small made-up directory tree: (folder, file sizes with kind).
@@ -16,17 +16,18 @@ fn sample_tree() -> Tree {
     let kinds = (0..6)
         .map(|k| KindStat {
             name: String::new(),
-            size: 0,
+            sizes: Sizes::default(),
             count: 0,
             color: crate::kinds::color_for_rank(k),
         })
         .collect();
     let node = |parent, size, is_dir, kind| Node {
-        name: String::new(),
+        name: Default::default(),
         parent,
         children: Vec::new(),
-        size,
+        sizes: Sizes { allocated: size, logical: size },
         is_dir,
+        read_error: false,
         kind,
         files: 0,
         mtime: 0,
@@ -40,14 +41,14 @@ fn sample_tree() -> Tree {
             let f = nodes.len();
             nodes.push(node(Some(dir), size, false, kind));
             nodes[dir].children.push(f);
-            nodes[dir].size += size;
+            nodes[dir].sizes += Sizes { allocated: size, logical: size };
         }
-        nodes[0].size += nodes[dir].size;
+        let sizes = nodes[dir].sizes;
+        nodes[0].sizes += sizes;
     }
-    let mut dirs = nodes[0].children.clone();
-    dirs.sort_by(|&a, &b| nodes[b].size.cmp(&nodes[a].size));
-    nodes[0].children = dirs;
-    Tree { nodes, kinds }
+    let mut tree = Tree { nodes, kinds, unreadable_dirs: 0 };
+    tree.sort_by_size(SizeMetric::Allocated);
+    tree
 }
 
 type P = (f32, f32);
@@ -92,7 +93,7 @@ pub fn render(size: usize) -> Vec<u8> {
 
     // Cushion texture for the block tops.
     const TEX: usize = 512;
-    let (tex, layout) = treemap::render(&tree, 0, TEX, TEX);
+    let (tex, layout) = treemap::render(&tree, 0, TEX, TEX, SizeMetric::Allocated);
 
     // Isometric projection of the unit square, with room for the extrusion.
     let s = big as f32 * 0.36;
