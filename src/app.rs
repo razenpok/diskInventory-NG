@@ -46,7 +46,7 @@ struct TreemapCache {
 
 struct ListCache {
     key: BrowseKey,
-    rows: Result<Vec<search::Row>, String>,
+    rows: Result<search::Rows, String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1139,7 +1139,7 @@ impl App {
                 let busy = self.rescan.is_some() || self.file_job.is_some();
                 let row_h = ui.spacing().interact_size.y;
                 ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
-                    for row in &rows[range] {
+                    for row in range.map(|i| rows.get(tree, i)) {
                         let idx = row.idx;
                         let node = &tree.nodes[idx];
                         ui.horizontal(|ui| {
@@ -1171,7 +1171,7 @@ impl App {
                 });
                 if let Some(idx) = clicked {
                     let modifiers = ui.input(click_modifiers);
-                    let order = if modifiers.shift { rows.iter().map(|row| row.idx).collect() } else { Vec::new() };
+                    let order = if modifiers.shift { rows.indices().collect() } else { Vec::new() };
                     self.select_row(idx, order, modifiers);
                 }
                 if let Some(idx) = secondary {

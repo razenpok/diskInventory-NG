@@ -1,10 +1,12 @@
 //! Query parsing and result construction for the browse panel.
 
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 
 use regex::{Regex, RegexBuilder};
 
+use crate::platform;
 use crate::scan::{SizeMetric, Sizes, Tree};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -45,6 +47,45 @@ pub struct Row {
     pub files: u64,
 }
 
+/// Browse results. File and folder lists can hold millions of rows, so
+/// they keep only node indices and read everything else from the tree.
+/// Per-folder kind totals keep their sums.
+pub enum Rows {
+    Entries(Vec<u32>),
+    Totals(Vec<Row>),
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Entries(rows) => rows.len(),
+            Self::Totals(rows) => rows.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, tree: &Tree, i: usize) -> Row {
+        match self {
+            Self::Entries(rows) => entry_row(tree, rows[i] as usize),
+            Self::Totals(rows) => rows[i],
+        }
+    }
+
+    pub fn indices(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Entries(rows) => Box::new(rows.iter().map(|&idx| idx as usize)),
+            Self::Totals(rows) => Box::new(rows.iter().map(|row| row.idx)),
+        }
+    }
+}
+
+fn entry_row(tree: &Tree, idx: usize) -> Row {
+    Row { idx, sizes: tree.entry_sizes(idx), files: u64::from(tree.nodes[idx].files) }
+}
+
 pub fn browse(
     tree: &Tree,
     mode: BrowseMode,
@@ -53,7 +94,7 @@ pub fn browse(
     metric: SizeMetric,
     sort: SortBy,
     reverse: bool,
-) -> Result<Vec<Row>, String> {
+) -> Result<Rows, String> {
     let query = Query::parse(query)?;
     let entries = tree.descendants(0).filter(|&idx| {
         let node = &tree.nodes[idx];
@@ -61,7 +102,7 @@ pub fn browse(
             && (node.is_dir() || kind.is_none_or(|kind| node.kind == kind))
             && query.matches(tree, idx, &OnceCell::new())
     });
-    let mut rows: Vec<Row> = if mode == BrowseMode::KindsByFolder {
+    if mode == BrowseMode::KindsByFolder {
         let mut by_parent = HashMap::<usize, (Sizes, u64)>::new();
         for idx in entries {
             let node = &tree.nodes[idx];
@@ -69,49 +110,63 @@ pub fn browse(
             totals.0 += node.sizes;
             totals.1 += 1;
         }
-        by_parent
+        let mut rows: Vec<Row> = by_parent
             .into_iter()
             .map(|(idx, (sizes, files))| Row { idx, sizes, files })
-            .collect()
-    } else {
-        entries
-            .map(|idx| Row {
-                idx,
-                sizes: tree.entry_sizes(idx),
-                files: u64::from(tree.nodes[idx].files),
-            })
-            .collect()
+            .collect();
+        rows.sort_unstable_by(|a, b| ordered(compare(tree, metric, sort, a, b), reverse).then_with(|| a.idx.cmp(&b.idx)));
+        return Ok(Rows::Totals(rows));
+    }
+
+    let mut rows: Vec<u32> = entries.map(|idx| idx as u32).collect();
+    type Key = fn(&Tree, usize, SizeMetric) -> u64;
+    let key: Option<Key> = match sort {
+        SortBy::Size => Some(|tree, idx, metric| tree.entry_sizes(idx).get(metric)),
+        SortBy::Files => Some(|tree, idx, _| u64::from(tree.nodes[idx].files)),
+        _ => None,
     };
-    sort_rows(&mut rows, tree, metric, sort, reverse);
-    Ok(rows)
+    if let Some(key) = key {
+        // Sizes can need a hard-link lookup, so read each once, largest first.
+        let mut keyed: Vec<(u64, u32)> = rows.iter().map(|&idx| (key(tree, idx as usize, metric), idx)).collect();
+        keyed.sort_unstable_by(|a, b| ordered(b.0.cmp(&a.0), reverse).then_with(|| a.1.cmp(&b.1)));
+        rows = keyed.into_iter().map(|(_, idx)| idx).collect();
+    } else {
+        rows.sort_unstable_by(|&a, &b| {
+            let (a, b) = (entry_row(tree, a as usize), entry_row(tree, b as usize));
+            ordered(compare(tree, metric, sort, &a, &b), reverse).then_with(|| a.idx.cmp(&b.idx))
+        });
+    }
+    Ok(Rows::Entries(rows))
 }
 
-pub fn sort_rows(rows: &mut [Row], tree: &Tree, metric: SizeMetric, sort: SortBy, reverse: bool) {
-    rows.sort_unstable_by(|a, b| {
-        let first = &tree.nodes[a.idx];
-        let second = &tree.nodes[b.idx];
-        let (first_details, second_details) = (tree.details(a.idx), tree.details(b.idx));
-        let order = match sort {
-            SortBy::Name => tree.name(a.idx).cmp(tree.name(b.idx)),
-            SortBy::Size => b.sizes.get(metric).cmp(&a.sizes.get(metric)),
-            SortBy::Files => b.files.cmp(&a.files),
-            SortBy::Modified => second.mtime().cmp(&first.mtime()),
-            SortBy::Owner => first_details
-                .map(|details| details.owner)
-                .cmp(&second_details.map(|details| details.owner)),
-            SortBy::Permissions => first_details
-                .map(|details| details.mode)
-                .cmp(&second_details.map(|details| details.mode)),
-            SortBy::HardLinks => second_details
-                .map(|details| details.links)
-                .cmp(&first_details.map(|details| details.links)),
-            SortBy::Storage => first_details
-                .map(|details| details.storage)
-                .cmp(&second_details.map(|details| details.storage)),
-        };
-        let order = if reverse { order.reverse() } else { order };
-        order.then_with(|| a.idx.cmp(&b.idx))
-    });
+fn ordered(order: Ordering, reverse: bool) -> Ordering {
+    if reverse { order.reverse() } else { order }
+}
+
+fn compare(tree: &Tree, metric: SizeMetric, sort: SortBy, a: &Row, b: &Row) -> Ordering {
+    let (first, second) = (&tree.nodes[a.idx], &tree.nodes[b.idx]);
+    let details = |pick: fn(platform::EntryDetails) -> u32| {
+        (tree.details(a.idx).map(pick), tree.details(b.idx).map(pick))
+    };
+    match sort {
+        SortBy::Name => tree.name(a.idx).cmp(tree.name(b.idx)),
+        SortBy::Size => b.sizes.get(metric).cmp(&a.sizes.get(metric)),
+        SortBy::Files => b.files.cmp(&a.files),
+        SortBy::Modified => second.mtime().cmp(&first.mtime()),
+        SortBy::Owner => {
+            let (x, y) = details(|d| d.owner);
+            x.cmp(&y)
+        }
+        SortBy::Permissions => {
+            let (x, y) = details(|d| u32::from(d.mode));
+            x.cmp(&y)
+        }
+        SortBy::HardLinks => {
+            let (x, y) = details(|d| d.links);
+            y.cmp(&x)
+        }
+        SortBy::Storage => tree.details(a.idx).map(|d| d.storage).cmp(&tree.details(b.idx).map(|d| d.storage)),
+    }
 }
 
 enum Query {
@@ -515,11 +570,30 @@ mod tests {
 
         let files = find(BrowseMode::Files);
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0].sizes.logical, 4096);
+        assert_eq!(files.get(&tree, 0).sizes.logical, 4096);
         let folders = find(BrowseMode::KindsByFolder);
         assert_eq!(folders.len(), 1);
-        assert_eq!(tree.path(folders[0].idx), folder);
-        assert_eq!((folders[0].files, folders[0].sizes.logical), (2, 6144));
+        let folder_row = folders.get(&tree, 0);
+        assert_eq!(tree.path(folder_row.idx), folder);
+        assert_eq!((folder_row.files, folder_row.sizes.logical), (2, 6144));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compact_rows_sort_by_size_name_and_reverse() {
+        let kind = crate::scan::KindStat { name: ".txt".into(), sizes: Sizes::default(), count: 3, color: [0; 3] };
+        let mut tree = Tree::synthetic(vec![kind]);
+        for (name, size) in [("b.txt", 20), ("a.txt", 30), ("c.txt", 10)] {
+            tree.push_child(0, name, Sizes { allocated: size, logical: size }, 0);
+        }
+        let names = |sort, reverse| {
+            let rows = browse(&tree, BrowseMode::Files, None, "", SizeMetric::Logical, sort, reverse).unwrap();
+            rows.indices().map(|idx| tree.name(idx).to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(SortBy::Size, false), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(names(SortBy::Size, true), ["c.txt", "b.txt", "a.txt"]);
+        assert_eq!(names(SortBy::Name, false), ["a.txt", "b.txt", "c.txt"]);
+        // Equal file counts keep scan order.
+        assert_eq!(names(SortBy::Files, false), ["b.txt", "a.txt", "c.txt"]);
     }
 }
