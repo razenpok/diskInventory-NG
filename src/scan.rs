@@ -120,6 +120,20 @@ impl Tree {
         parts.iter().rev().collect()
     }
 
+    pub fn descendants(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut stack = vec![idx];
+        std::iter::from_fn(move || {
+            let idx = stack.pop()?;
+            stack.extend(self.nodes[idx].children.iter().rev());
+            Some(idx)
+        })
+        .skip(1)
+    }
+
+    pub fn entry_sizes(&self, idx: usize) -> Sizes {
+        self.hard_links.get(&idx).map_or(self.nodes[idx].sizes, |link| link.sizes)
+    }
+
     pub fn find_path(&self, path: &Path) -> Option<usize> {
         let relative = path.strip_prefix(Path::new(&self.nodes[0].name)).ok()?;
         relative.iter().try_fold(0, |parent, component| {

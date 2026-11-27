@@ -8,6 +8,7 @@ mod icon;
 mod kinds;
 mod platform;
 mod scan;
+mod search;
 mod treemap;
 mod volumes;
 

@@ -41,7 +41,10 @@ downloads, caches and VM images jump right out.
   coloured like the treemap. Click one to list its files or export all kinds to CSV.
 - **Size metrics** — switch between on-disk and logical sizes in the toolbar.
 - **Scan coverage** — the results show how many folders had read errors.
-- **Selection list** — the largest files, filterable by kind and searchable by name.
+- **Browse** — search all files, find the largest folders, or group a file kind by folder.
+  Sort results by name, size, file count, or modification time. Queries support wildcards,
+  `AND`/`OR`/`NOT`, regular expressions such as `re:"^report"`, and filters such as
+  `path:"Project Files"`, `size:>=100MiB`, `allocated:>1GiB`, and `modified:>=2026-01-01`.
 - **Inspector** — size, share of the total, file count, kind and age of the selection.
 - **Zoom** into any folder (double-click or <kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↓</kbd>) and back out (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>↑</kbd>).
 - **Act on it** — show in Finder / Explorer / your file manager (<kbd>⌘</kbd>/<kbd>Ctrl</kbd> <kbd>R</kbd>), Open, or Move to Trash (Recycle Bin on Windows);

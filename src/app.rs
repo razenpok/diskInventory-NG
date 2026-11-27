@@ -16,10 +16,9 @@ use eframe::egui::{
 
 use crate::platform::{self, CMD, REVEAL_LABEL};
 use crate::scan::{self, Progress, SizeMetric, Tree, NO_KIND};
+use crate::search::{self, BrowseMode, SortBy};
 use crate::treemap::{self, Layout};
 use crate::volumes::{self, Volume};
-
-const MAX_LIST: usize = 1000;
 
 fn fmt_size(bytes: u64) -> String {
     ByteSize(bytes).to_string()
@@ -44,9 +43,18 @@ struct TreemapCache {
 }
 
 struct ListCache {
-    key: (Option<u32>, String, u64),
-    items: Vec<usize>,
-    total: usize,
+    key: BrowseKey,
+    rows: Result<Vec<search::Row>, String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BrowseKey {
+    mode: BrowseMode,
+    kind: Option<u32>,
+    query: String,
+    generation: u64,
+    sort: SortBy,
+    reverse: bool,
 }
 
 /// A background rescan of one folder.
@@ -81,6 +89,9 @@ pub struct App {
     scroll_to_selection: bool,
     treemap: Option<TreemapCache>,
     kind_filter: Option<u32>,
+    browse_mode: BrowseMode,
+    browse_sort: SortBy,
+    browse_reverse: bool,
     search: String,
     list: Option<ListCache>,
     show_list: bool,
@@ -106,6 +117,9 @@ impl App {
             scroll_to_selection: false,
             treemap: None,
             kind_filter: None,
+            browse_mode: BrowseMode::default(),
+            browse_sort: SortBy::default(),
+            browse_reverse: false,
             search: String::new(),
             list: None,
             show_list: false,
@@ -483,7 +497,7 @@ impl App {
                         }
                     })
                     .response.on_hover_text("Size used to sort files and draw the treemap");
-                ui.toggle_value(&mut self.show_list, "Selection List");
+                ui.toggle_value(&mut self.show_list, "Browse");
                 ui.toggle_value(&mut self.show_inspector, "Inspector");
             });
         });
@@ -665,6 +679,9 @@ impl App {
             });
         if let Some(k) = pick {
             self.kind_filter = if self.kind_filter == Some(k) { None } else { Some(k) };
+            if self.browse_mode == BrowseMode::Folders {
+                self.browse_mode = BrowseMode::Files;
+            }
             self.show_list = true;
         }
 
@@ -818,70 +835,105 @@ impl App {
     fn selection_list(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("selection_list")
             .resizable(true)
-            .default_height(220.0)
+            .default_height(250.0)
             .show(ctx, |ui| {
                 let Some(tree) = &self.tree else { return };
-                ui.horizontal(|ui| {
-                    ui.heading("Selection List");
-                    ui.label("Kind:");
-                    let label = self.kind_filter.map_or("All kinds".to_owned(), |k| tree.kinds[k as usize].name.clone());
-                    egui::ComboBox::from_id_salt("kind_filter").selected_text(label).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.kind_filter, None, "All kinds");
-                        for (k, kind) in tree.kinds.iter().enumerate().take(200) {
-                            ui.selectable_value(&mut self.kind_filter, Some(k as u32), &kind.name);
-                        }
-                    });
-                    ui.label("Search:");
-                    ui.text_edit_singleline(&mut self.search);
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("browse_mode")
+                        .selected_text(self.browse_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in [BrowseMode::Files, BrowseMode::Folders, BrowseMode::KindsByFolder] {
+                                ui.selectable_value(&mut self.browse_mode, mode, mode.label());
+                            }
+                        });
+                    if self.browse_mode != BrowseMode::Folders {
+                        let label = self.kind_filter.map_or("All kinds", |k| &tree.kinds[k as usize].name);
+                        egui::ComboBox::from_id_salt("kind_filter").selected_text(label).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.kind_filter, None, "All kinds");
+                            for (k, kind) in tree.kinds.iter().enumerate().filter(|(_, kind)| kind.count > 0) {
+                                ui.selectable_value(&mut self.kind_filter, Some(k as u32), &kind.name);
+                            }
+                        });
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(240.0));
+                    ui.small_button("?").on_hover_text(
+                        "Use AND, OR, NOT, parentheses, quoted text, and wildcards such as *.log.\n\
+                         Fields include path:, kind:, re:, size:>100MiB, allocated:>1GiB, and modified:>=2026-01-01.",
+                    );
                 });
 
-                let key = (self.kind_filter, self.search.to_lowercase(), self.generation);
-                if self.list.as_ref().is_none_or(|l| l.key != key) {
-                    let mut all: Vec<usize> = Vec::new();
-                    let mut stack = vec![0usize];
-                    while let Some(i) = stack.pop() {
-                        let n = &tree.nodes[i];
-                        stack.extend_from_slice(&n.children);
-                        if n.is_dir {
-                            continue;
-                        }
-                        if key.0.is_some_and(|k| k != n.kind) {
-                            continue;
-                        }
-                        if !key.1.is_empty() && !n.name.to_string_lossy().to_lowercase().contains(&key.1) {
-                            continue;
-                        }
-                        all.push(i);
-                    }
-                    all.sort_by_key(|&idx| std::cmp::Reverse(tree.nodes[idx].sizes.get(self.size_metric)));
-                    let total = all.len();
-                    all.truncate(MAX_LIST);
-                    self.list = Some(ListCache { key, items: all, total });
+                ui.horizontal(|ui| {
+                    self.browse_sort_column(ui, SortBy::Name, "Name", 190.0);
+                    self.browse_sort_column(ui, SortBy::Size, self.size_metric.label(), 112.0);
+                    self.browse_sort_column(ui, SortBy::Files, "Files", 60.0);
+                    self.browse_sort_column(ui, SortBy::Modified, "Modified", 112.0);
+                    ui.label("Location");
+                });
+
+                let Some(tree) = &self.tree else { return };
+                let key = BrowseKey {
+                    mode: self.browse_mode,
+                    kind: self.kind_filter,
+                    query: self.search.clone(),
+                    generation: self.generation,
+                    sort: self.browse_sort,
+                    reverse: self.browse_reverse,
+                };
+                if self.list.as_ref().is_none_or(|cached| cached.key != key) {
+                    let rows = search::browse(tree, key.mode, key.kind, &key.query, self.size_metric, key.sort, key.reverse);
+                    self.list = Some(ListCache { key, rows });
                 }
-                let list = self.list.as_ref().unwrap();
-                ui.label(
-                    RichText::new(format!("{} files (showing the largest {})", list.total, list.items.len().min(MAX_LIST)))
-                        .weak(),
-                );
+                let Some(list) = &self.list else { return };
+                let rows = match &list.rows {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        return;
+                    }
+                };
+                if rows.is_empty() {
+                    ui.label("No matches");
+                    return;
+                }
+                let result_label = if self.browse_mode == BrowseMode::Files { "files" } else { "folders" };
+                ui.label(format!("{} {result_label}", rows.len()));
 
                 let mut clicked = None;
                 let row_h = ui.spacing().interact_size.y;
-                ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, list.items.len(), |ui, range| {
-                    for &i in &list.items[range] {
+                ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        let idx = row.idx;
+                        let node = &tree.nodes[idx];
                         ui.horizontal(|ui| {
-                            let n = &tree.nodes[i];
-                            ui.label(RichText::new(fmt_size(n.sizes.get(self.size_metric))).monospace());
-                            if ui.selectable_label(self.selected == Some(i), n.name.to_string_lossy()).clicked() {
-                                clicked = Some(i);
+                            let name = node.name.to_string_lossy();
+                            if ui.add_sized([190.0, row_h], egui::SelectableLabel::new(self.selected == Some(idx), &*name))
+                                .on_hover_text(&*name).clicked()
+                            {
+                                clicked = Some(idx);
                             }
-                            ui.label(RichText::new(tree.path(n.parent.unwrap_or(0)).display().to_string()).weak());
+                            ui.add_sized([112.0, row_h], egui::Label::new(fmt_size(row.sizes.get(self.size_metric))));
+                            ui.add_sized([60.0, row_h], egui::Label::new(row.files.to_string()));
+                            ui.add_sized([112.0, row_h], egui::Label::new(fmt_age(node.mtime)));
+                            let parent = tree.path(node.parent.unwrap_or(0));
+                            ui.add(egui::Label::new(parent.to_string_lossy()).truncate())
+                                .on_hover_text(parent.to_string_lossy());
                         });
                     }
                 });
-                if let Some(c) = clicked {
-                    self.select(c);
+                if let Some(idx) = clicked {
+                    self.select(idx);
                 }
             });
+    }
+
+    fn browse_sort_column(&mut self, ui: &mut egui::Ui, sort: SortBy, label: &str, width: f32) {
+        let active = self.browse_sort == sort;
+        let descending = (sort != SortBy::Name) != self.browse_reverse;
+        let title = if active { format!("{label} {}", if descending { "↓" } else { "↑" }) } else { label.into() };
+        if ui.add_sized([width, ui.spacing().interact_size.y], egui::Button::new(title).selected(active)).clicked() {
+            self.browse_reverse = active && !self.browse_reverse;
+            self.browse_sort = sort;
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
