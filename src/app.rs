@@ -1042,12 +1042,25 @@ impl App {
             }
         }
         if let Some(h) = self.hovered {
+            let name = tree.name(h).to_string_lossy();
+            let kind = format!("{} — {}", fmt_size(tree.size(h, self.size_metric)), tree.kind_name(h));
+            let folder = tree.nodes[h].parent().filter(|&p| p != self.zoom).map(|f| {
+                format!("in {} — {}", tree.name(f).to_string_lossy(), fmt_size(tree.size(f, self.size_metric)))
+            });
             resp.clone().on_hover_ui_at_pointer(|ui| {
-                ui.strong(tree.name(h).to_string_lossy());
-                ui.label(format!("{} — {}", fmt_size(tree.size(h, self.size_metric)), tree.kind_name(h)));
-                if let Some(f) = tree.nodes[h].parent().filter(|&p| p != self.zoom) {
-                    let size = tree.size(f, self.size_metric);
-                    ui.weak(format!("in {} — {}", tree.name(f).to_string_lossy(), fmt_size(size)));
+                // Near the right edge the tooltip would otherwise squeeze into the
+                // space left of the screen edge; ask for the text's own width so
+                // it moves left instead.
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let width = [&*name, &kind, folder.as_deref().unwrap_or("")]
+                    .iter()
+                    .map(|s| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x))
+                    .fold(0.0, f32::max);
+                ui.set_min_width(width.min(ui.spacing().tooltip_width).min(ui.ctx().screen_rect().width() - 40.0));
+                ui.strong(&*name);
+                ui.label(&kind);
+                if let Some(folder) = &folder {
+                    ui.weak(folder);
                 }
             });
         }
