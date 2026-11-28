@@ -42,7 +42,14 @@ struct TreemapCache {
     root: usize,
     generation: u64,
     focused_kind: Option<u32>,
+    /// The size the view last asked for, and when it changed. While the view
+    /// keeps resizing (say, a window being maximized) the old image is
+    /// stretched, and the treemap is drawn again once the size settles.
+    wanted: ([usize; 2], Instant),
 }
+
+/// How long the view's size must stay put before the treemap is redrawn.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 
 struct ListCache {
     key: BrowseKey,
@@ -937,11 +944,24 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).max(1.0) as usize, (rect.height() * ppp).max(1.0) as usize];
 
-        let stale = self
+        let mut stale = self
             .treemap
             .as_ref()
             .is_none_or(|c| c.size != size || c.root != self.zoom || c.generation != self.generation
                 || c.focused_kind != self.kind_filter);
+        if let Some(c) = &mut self.treemap
+            && c.root == self.zoom && c.generation == self.generation && c.focused_kind == self.kind_filter
+            && c.size != size
+        {
+            if c.wanted.0 != size {
+                c.wanted = (size, Instant::now());
+            }
+            let waited = c.wanted.1.elapsed();
+            if waited < RESIZE_SETTLE {
+                stale = false;
+                ui.ctx().request_repaint_after(RESIZE_SETTLE - waited);
+            }
+        }
         if stale {
             let (img, layout) = treemap::render(tree, self.zoom, size[0], size[1], self.size_metric, self.kind_filter);
             let image = ColorImage::from_rgba_unmultiplied(size, &img.rgba);
@@ -958,6 +978,7 @@ impl App {
                         root: self.zoom,
                         generation: self.generation,
                         focused_kind: self.kind_filter,
+                        wanted: (size, Instant::now()),
                     })
                 }
             }
@@ -968,6 +989,7 @@ impl App {
             c.focused_kind = self.kind_filter;
         }
         let cache = self.treemap.as_ref().unwrap();
+        let size = cache.size;
 
         let resp = ui.allocate_rect(rect, Sense::click());
         let painter = ui.painter_at(rect);
