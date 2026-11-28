@@ -111,6 +111,7 @@ pub struct App {
     file_notice: Option<String>,
     error: Option<String>,
     volumes: Vec<Volume>,
+    home: Option<PathBuf>,
     volumes_refreshed: Instant,
     rescan: Option<Rescan>,
 }
@@ -146,6 +147,7 @@ impl App {
             file_notice: None,
             error: None,
             volumes: volumes::list(),
+            home: volumes::home(),
             volumes_refreshed: Instant::now(),
             rescan: None,
         };
@@ -470,15 +472,32 @@ impl App {
                                     ui.add(egui::ProgressBar::new(frac).desired_width(380.0));
                                 });
                                 ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("Open Volume").clicked() {
+                                    if ui.button("Scan").clicked() {
                                         chosen = Some(v.path.clone());
                                     }
                                 });
                             });
                         });
                     }
+                    if let Some(home) = &self.home {
+                        ui.group(|ui| {
+                            ui.set_width(540.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("🏠").size(28.0));
+                                ui.vertical(|ui| {
+                                    ui.strong("Home Folder");
+                                    ui.label(home.display().to_string());
+                                });
+                                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Scan").clicked() {
+                                        chosen = Some(home.clone());
+                                    }
+                                });
+                            });
+                        });
+                    }
                     ui.add_space(12.0);
-                    if ui.button("📂 Open Folder…").clicked() {
+                    if ui.button("📂 Scan Folder…").clicked() {
                         chosen = rfd::FileDialog::new().pick_folder();
                     }
                 });
@@ -598,7 +617,7 @@ impl App {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let has_sel = self.selection.primary.is_some();
-                if ui.add_enabled(self.file_job.is_none(), egui::Button::new("⏏ Volumes")).clicked() {
+                if ui.add_enabled(self.file_job.is_none(), egui::Button::new("🖴 Locations")).clicked() {
                     self.screen = Screen::Start;
                 }
                 if ui.add_enabled(self.file_job.is_none(), egui::Button::new("⟳ Rescan")).clicked()

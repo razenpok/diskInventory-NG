@@ -1,4 +1,4 @@
-//! Mounted volume discovery for the start window.
+//! Places offered in the start window: mounted volumes and the home folder.
 
 use std::path::PathBuf;
 
@@ -7,6 +7,13 @@ pub struct Volume {
     pub path: PathBuf,
     pub total: u64,
     pub free: u64,
+}
+
+/// The user's home folder, if it is known and exists.
+pub fn home() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let path = PathBuf::from(std::env::var_os(var)?);
+    path.is_dir().then_some(path)
 }
 
 #[cfg(target_os = "macos")]
@@ -31,6 +38,8 @@ pub fn list() -> Vec<Volume> {
             .map(|e| e.path())
             // The boot volume shows up in /Volumes as a symlink to "/".
             .filter(|p| !p.is_symlink())
+            // The recovery system and hidden mounts are not worth scanning.
+            .filter(|p| p.file_name().is_some_and(|n| n != "Recovery" && !n.to_string_lossy().starts_with('.')))
             .collect();
         more.sort();
         paths.extend(more);

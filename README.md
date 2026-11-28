@@ -55,7 +55,7 @@ downloads, caches and VM images jump right out.
   hard-link count, and storage status on macOS and Linux.
 - **Rescan just one folder** after cleaning up (right-click → *Rescan This Folder*),
   in the background. Rescans preserve selection, zoom and expanded folders where possible.
-- **Volume list** on launch that follows disks as they are mounted and unmounted.
+- **Locations list** on launch: your home folder plus volumes, updated as disks are mounted and unmounted.
 - Counts hard links once and doesn't wander into other volumes.
 
 ## 📦 Install
@@ -96,7 +96,7 @@ Requires a stable [Rust](https://rustup.rs) toolchain. On Debian/Ubuntu also ins
 ```sh
 git clone https://github.com/surak/diskInventory-NG.git
 cd diskInventory-NG
-cargo run --release                 # start with the volume list
+cargo run --release                 # start with the locations list
 cargo run --release -- ~/Downloads  # or scan a folder right away
 ```
 
@@ -134,7 +134,7 @@ cargo run --release -- --scan-only ~/Library
 | [`src/treemap.rs`](src/treemap.rs) | Aligned-row layout and cushion shading, rendered to a texture |
 | [`src/app.rs`](src/app.rs) | The [egui](https://github.com/emilk/egui) user interface |
 | [`src/icon.rs`](src/icon.rs) | Procedural isometric treemap app icon |
-| [`src/volumes.rs`](src/volumes.rs) | Mounted volume discovery |
+| [`src/volumes.rs`](src/volumes.rs) | Volumes and home folder for the start window |
 | [`src/platform.rs`](src/platform.rs) | OS specifics: file sizes, file manager, shortcuts |
 | [`src/kinds.rs`](src/kinds.rs) | File kind colour palette |
 | [`scripts/`](scripts) | Packaging: `.app` + DMG, Linux tarball + AppImage, Windows zip |
