@@ -264,6 +264,8 @@ struct Entry {
     is_regular: bool,
     mtime: i64,
     details: Option<platform::EntryDetails>,
+    /// Clone family id and size, for a file sharing all its blocks.
+    family: Option<(u64, u32)>,
 }
 
 /// File names, stored back to back so millions of short names don't each
@@ -526,8 +528,24 @@ pub struct Tree {
     pub unreadable_dirs: u64,
     links: Vec<LinkGroup>,
     free_links: Vec<u32>,
+    families: Vec<CloneFamily>,
+    family_index: HashMap<FileId, u32>,
+    /// The clone family of each path to a file sharing all its blocks.
+    family_of: HashMap<u32, u32>,
     exceptions: Exceptions,
     free_nodes: Vec<usize>,
+}
+
+/// Files that share all their blocks. Once every member is in the scan, one
+/// path counts the shared blocks as unique.
+#[derive(Clone, Copy)]
+struct CloneFamily {
+    /// (device, clone id).
+    id: FileId,
+    /// Files in the family on the volume.
+    size: u32,
+    /// The path counting the blocks, or `NONE`.
+    holder: u32,
 }
 
 type FileId = (u64, u64);
@@ -544,6 +562,9 @@ impl Tree {
             unreadable_dirs: 0,
             links: Vec::new(),
             free_links: Vec::new(),
+            families: Vec::new(),
+            family_index: HashMap::new(),
+            family_of: HashMap::new(),
             exceptions: Exceptions::default(),
             free_nodes: Vec::new(),
         }
@@ -627,6 +648,8 @@ impl Tree {
         let shared = sizes.unique != sizes.allocated;
         if shared && sizes.unique != 0 {
             self.exceptions.unique.insert(key, sizes.unique);
+        } else {
+            self.exceptions.unique.remove(&key);
         }
         let node = &mut self.nodes[idx];
         node.size = size;
@@ -844,6 +867,7 @@ impl Tree {
         if removed_links {
             self.rebalance_hard_links(metric);
         }
+        self.rebalance_families(metric);
         self.trim_free_tail();
         self.names.compact(&mut self.nodes);
     }
@@ -878,6 +902,12 @@ impl Tree {
                     }
                 }
                 self.exceptions.remove(i as u32);
+                if let Some(f) = self.family_of.remove(&(i as u32)) {
+                    let family = &mut self.families[f as usize];
+                    if family.holder == i as u32 {
+                        family.holder = NONE;
+                    }
+                }
             }
             self.free_nodes.push(i);
         }
@@ -932,6 +962,81 @@ impl Tree {
         for idx in changed_folders {
             self.sort_children(idx, metric);
         }
+    }
+
+    fn join_family(&mut self, idx: usize, id: FileId, size: u32) {
+        let next = self.families.len() as u32;
+        let f = *self.family_index.entry(id).or_insert(next);
+        if f == next {
+            self.families.push(CloneFamily { id, size, holder: NONE });
+        }
+        self.families[f as usize].size = size;
+        self.family_of.insert(link_id(idx), f);
+    }
+
+    /// Gives each clone family with all its files in the scan one path that
+    /// counts the shared blocks: the original (its inode is the clone id,
+    /// such as a package manager's store copy), or else the oldest file.
+    /// Returns the paths whose unique size changed.
+    fn credit_families(&mut self) -> Vec<usize> {
+        if self.families.is_empty() {
+            return Vec::new();
+        }
+        let mut members = vec![0u32; self.families.len()];
+        let mut best: Vec<Option<(bool, std::cmp::Reverse<u64>, u32)>> = vec![None; self.families.len()];
+        let mut linked = HashSet::new();
+        for (&path, &f) in &self.family_of {
+            let node = &self.nodes[path as usize];
+            // A hard-linked file is one member however many paths it has,
+            // and never the holder: its sizes belong to its link group.
+            if node.is_linked() {
+                members[f as usize] += u32::from(linked.insert((f, node.link)));
+                continue;
+            }
+            members[f as usize] += 1;
+            let ino = self.ino(path as usize);
+            let candidate = (ino == self.families[f as usize].id.1, std::cmp::Reverse(ino), path);
+            best[f as usize] = best[f as usize].max(Some(candidate));
+        }
+        let mut changed = Vec::new();
+        for f in 0..self.families.len() {
+            let family = self.families[f];
+            let holder = best[f].filter(|_| members[f] >= family.size).map_or(NONE, |(_, _, path)| path);
+            if holder == family.holder {
+                continue;
+            }
+            if family.holder != NONE {
+                self.set_unique(family.holder as usize, 0);
+                changed.push(family.holder as usize);
+            }
+            if holder != NONE {
+                let allocated = self.file_sizes(holder as usize).allocated;
+                self.set_unique(holder as usize, allocated);
+                changed.push(holder as usize);
+            }
+            self.families[f].holder = holder;
+        }
+        changed
+    }
+
+    fn rebalance_families(&mut self, metric: SizeMetric) {
+        let changed: HashSet<usize> = self.credit_families().into_iter().flat_map(|idx| self.ancestors(idx).collect::<Vec<_>>()).collect();
+        for idx in changed {
+            self.sort_children(idx, metric);
+        }
+    }
+
+    /// Changes a file's unique size and the totals counting it.
+    fn set_unique(&mut self, idx: usize, unique: u64) {
+        let old = self.file_sizes(idx);
+        self.set_file_sizes(idx, Sizes { unique, ..old });
+        let (removed, added) = (Sizes { unique: old.unique, ..Sizes::default() }, Sizes { unique, ..Sizes::default() });
+        let kind = &mut self.kinds[self.nodes[idx].kind as usize];
+        kind.sizes -= removed;
+        kind.sizes += added;
+        let parent = self.nodes[idx].parent();
+        self.add_to_folders(parent, removed, 0, false);
+        self.add_to_folders(parent, added, 0, true);
     }
 
     fn ancestors(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
@@ -1088,6 +1193,30 @@ impl Tree {
             self.nodes[target as usize] = n;
         }
         self.exceptions.absorb(sub.exceptions, slot);
+
+        // Clone families: a family the sub-scan credited keeps that credit
+        // unless one of our paths already counts it.
+        let mut doubled_families = Vec::new();
+        for family in &sub.families {
+            let next = self.families.len() as u32;
+            let f = *self.family_index.entry(family.id).or_insert(next);
+            if f == next {
+                self.families.push(CloneFamily { holder: NONE, ..*family });
+            }
+            let ours = &mut self.families[f as usize];
+            ours.size = family.size;
+            if family.holder != NONE {
+                if ours.holder == NONE {
+                    ours.holder = slot(family.holder);
+                } else {
+                    doubled_families.push(slot(family.holder) as usize);
+                }
+            }
+        }
+        for (&path, &f) in &sub.family_of {
+            let f = self.family_index[&sub.families[f as usize].id];
+            self.family_of.insert(slot(path), f);
+        }
         let node = &mut self.nodes[idx];
         node.mtime = root.mtime;
         node.link = root.link;
@@ -1116,6 +1245,9 @@ impl Tree {
             self.kinds[kind as usize].sizes -= charged;
             self.add_to_folders(self.nodes[path].parent(), charged, 0, false);
         }
+        for path in doubled_families {
+            self.set_unique(path, 0);
+        }
         let mut p = parent;
         while let Some(i) = p {
             p = self.nodes[i].parent();
@@ -1125,6 +1257,7 @@ impl Tree {
         if removed_links || !sub.links.is_empty() {
             self.rebalance_hard_links(metric);
         }
+        self.rebalance_families(metric);
         self.trim_free_tail();
         self.names.compact(&mut self.nodes);
     }
@@ -1195,12 +1328,13 @@ impl Walker<'_> {
             }) {
                 continue;
             }
+            let mut cloned = None;
             let sizes = if is_dir {
                 Sizes::default()
             } else {
                 let allocated = platform::disk_size(&metadata);
-                let unique = if metadata.is_file() && allocated > 0 { platform::unique_size(&entry.path()) } else { None };
-                Sizes { allocated, logical: metadata.len(), unique: unique.map_or(allocated, |unique| unique.min(allocated)) }
+                cloned = if metadata.is_file() && allocated > 0 { platform::cloned(&entry.path()) } else { None };
+                Sizes { allocated, logical: metadata.len(), unique: cloned.map_or(allocated, |cloned| cloned.unique.min(allocated)) }
             };
             let name = entry.file_name();
             let entry = Entry {
@@ -1211,8 +1345,10 @@ impl Walker<'_> {
                 is_regular: metadata.is_file(),
                 mtime: platform::mtime(&metadata),
                 details: platform::entry_details(&metadata),
+                family: None,
             };
             let hard_link = if is_dir { None } else { platform::hard_link_id(&metadata) };
+            let entry = Entry { family: cloned.and_then(|cloned| cloned.family), ..entry };
             batch.push(PendingNode { entry, path: directory, hard_link });
             if batch.len() == BATCH_SIZE {
                 self.flush(idx, &mut batch, &mut children, &mut directories);
@@ -1280,6 +1416,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Option<Tree> {
         is_regular: false,
         mtime: metadata.as_ref().map_or(0, platform::mtime),
         details: metadata.as_ref().and_then(platform::entry_details),
+        family: None,
     }, None);
     let walker = Walker { scanner: Mutex::new(scanner), scope, progress };
     walker.walk(0, &walk_root);
@@ -1351,6 +1488,9 @@ impl Scanner {
             tree.nodes.push(node);
             tree.set_file_sizes(idx, entry.sizes);
         }
+        if let (Some((id, size)), Some(details)) = (entry.family, entry.details) {
+            tree.join_family(idx, (details.identity.0, id), size);
+        }
         let sizes = tree.sizes(idx);
         let kind = &mut tree.kinds[tree.nodes[idx].kind as usize];
         kind.sizes += sizes;
@@ -1397,6 +1537,7 @@ impl Scanner {
             folder.sizes += sizes;
             folder.files += files;
         }
+        tree.credit_families();
 
         // Sort children largest first (required by the treemap layout).
         tree.sort_by_size(SizeMetric::Allocated);
@@ -1463,6 +1604,15 @@ impl Tree {
         }
         for (stat, (sizes, count)) in self.kinds.iter().zip(kinds) {
             assert_eq!((stat.sizes, stat.count), (sizes, count), "kind {}", stat.name);
+        }
+        for (f, family) in self.families.iter().enumerate() {
+            if family.holder != NONE {
+                let holder = family.holder as usize;
+                assert!(self.is_live(holder), "a clone family's holder was removed");
+                assert_eq!(self.family_of.get(&family.holder), Some(&(f as u32)), "holder outside its family");
+                let sizes = self.file_sizes(holder);
+                assert_eq!(sizes.unique, sizes.allocated, "holder counts the shared blocks");
+            }
         }
         for (group, (count, charged)) in self.links.iter().zip(paths) {
             assert_eq!(group.paths, count, "paths of a linked inode");
@@ -1685,28 +1835,56 @@ mod tests {
     #[test]
     fn clones_count_only_their_unshared_blocks() {
         use std::os::unix::ffi::OsStrExt;
+        const MIB: u64 = 1 << 20;
         let root = std::env::temp_dir().join(format!("dinv-clone-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("original.bin"), vec![7u8; 1 << 20]).unwrap();
-        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        for name in ["clone.bin", "edited.bin"] {
-            // SAFETY: both arguments are valid NUL-terminated paths.
-            assert_eq!(unsafe { libc::clonefile(c(&root.join("original.bin")).as_ptr(), c(&root.join(name)).as_ptr(), 0) }, 0);
+        for dir in ["a", "sub", "h"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
         }
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let clone = |from: &str, to: &str| {
+            // SAFETY: both arguments are valid NUL-terminated paths.
+            assert_eq!(unsafe { libc::clonefile(c(&root.join(from)).as_ptr(), c(&root.join(to)).as_ptr(), 0) }, 0);
+        };
+        fs::write(root.join("a/original.bin"), vec![7u8; MIB as usize]).unwrap();
+        clone("a/original.bin", "sub/clone.bin");
+        clone("a/original.bin", "edited.bin");
         let mut edited = fs::OpenOptions::new().write(true).open(root.join("edited.bin")).unwrap();
         std::io::Write::write_all(&mut edited, &[1u8; 4096]).unwrap();
         edited.sync_all().unwrap();
+        // A hard-linked original: its clone counts the shared blocks.
+        fs::write(root.join("h/x.bin"), vec![8u8; MIB as usize]).unwrap();
+        fs::hard_link(root.join("h/x.bin"), root.join("h/y.bin")).unwrap();
+        clone("h/x.bin", "h/z.bin");
 
+        let metric = SizeMetric::Unique;
         let mut tree = scan(&root, &Progress::default()).unwrap();
-        tree.sort_by_size(SizeMetric::Unique);
-        tree.check_invariants(SizeMetric::Unique);
-        let sizes = |name| tree.entry_sizes(find(&tree, name));
-        assert_eq!((sizes("original.bin").allocated, sizes("original.bin").unique), (1 << 20, 0));
-        assert_eq!((sizes("clone.bin").allocated, sizes("clone.bin").unique), (1 << 20, 0));
-        let edited = sizes("edited.bin");
+        tree.sort_by_size(metric);
+        tree.check_invariants(metric);
+        let unique = |tree: &Tree, name| tree.entry_sizes(find(tree, name)).unique;
+        assert_eq!(tree.entry_sizes(find(&tree, "original.bin")).allocated, MIB);
+        assert_eq!((unique(&tree, "original.bin"), unique(&tree, "clone.bin")), (MIB, 0));
+        assert_eq!((unique(&tree, "x.bin"), unique(&tree, "z.bin")), (0, MIB));
+        let edited = tree.entry_sizes(find(&tree, "edited.bin"));
         assert!(edited.unique > 0 && edited.unique < edited.allocated, "{edited:?}");
-        assert_eq!(tree.sizes(0).unique, edited.unique);
+        let total = 2 * MIB + edited.unique;
+        assert_eq!(tree.sizes(0).unique, total);
+
+        // Rescanning either side of the family keeps one credit.
+        for dir in ["a", "sub", "h"] {
+            let idx = tree.find_path(&root.join(dir)).unwrap();
+            tree.replace_subtree(idx, scan(&root.join(dir), &Progress::default()).unwrap(), metric);
+            tree.check_invariants(metric);
+            assert_eq!(tree.sizes(0).unique, total, "after rescanning {dir}");
+            assert_eq!(unique(&tree, "original.bin"), MIB);
+        }
+        // Without its clone, the original no longer frees the shared blocks.
+        tree.remove(find(&tree, "clone.bin"), metric);
+        tree.check_invariants(metric);
+        assert_eq!(unique(&tree, "original.bin"), 0);
+        assert_eq!(tree.sizes(0).unique, MIB + edited.unique);
+        // Without the original in the scan, no one counts the shared blocks.
+        assert_eq!(scan(&root.join("sub"), &Progress::default()).unwrap().sizes(0).unique, 0);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -78,29 +78,61 @@ pub fn disk_size(md: &Metadata) -> u64 {
     md.len()
 }
 
-/// Bytes no APFS clone shares with this file, or `None` for a file that was
-/// never cloned. Asking only cloned files is faster, and keeps snapshots from
-/// zeroing every older file.
-#[cfg(target_os = "macos")]
-pub fn unique_size(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let flags = extended_attribute(&path, libc::ATTR_CMNEXT_EXT_FLAGS)?;
-    if flags & EF_MAY_SHARE_BLOCKS == 0 {
-        return None;
-    }
-    extended_attribute(&path, libc::ATTR_CMNEXT_PRIVATESIZE)
+/// What a file cloned on APFS shares with its clones.
+#[derive(Clone, Copy, Debug)]
+pub struct Cloned {
+    /// Bytes no clone shares with this file.
+    pub unique: u64,
+    /// For a file sharing every block: its clone family's id and how many
+    /// files on the volume belong to it.
+    pub family: Option<(u64, u32)>,
 }
 
-/// One 64-bit `ATTR_CMNEXT_*` attribute of the file at `path`.
+/// Clone details, or `None` for a file that was never cloned. Asking only
+/// cloned files is faster, and keeps snapshots from zeroing every older file.
 #[cfg(target_os = "macos")]
-fn extended_attribute(path: &std::ffi::CStr, attribute: libc::attrgroup_t) -> Option<u64> {
+pub fn cloned(path: &Path) -> Option<Cloned> {
+    use std::os::unix::ffi::OsStrExt;
+    const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
+    const EF_SHARES_ALL_BLOCKS: u64 = 0x40;
+    const ATTR_CMNEXT_CLONE_REFCNT: libc::attrgroup_t = 0x1000;
+    #[derive(Clone, Copy)]
     #[repr(C, packed(4))]
-    struct Reply {
+    struct Clone {
+        private_size: u64,
+        id: u64,
+        count: u32,
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let (returned, flags) = extended_attributes::<u64>(&path, libc::ATTR_CMNEXT_EXT_FLAGS)?;
+    if returned & libc::ATTR_CMNEXT_EXT_FLAGS == 0 || flags & EF_MAY_SHARE_BLOCKS == 0 {
+        return None;
+    }
+    let wanted = libc::ATTR_CMNEXT_PRIVATESIZE | libc::ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT;
+    // Kernels before clone counting reject the whole request.
+    let (returned, clone) = extended_attributes::<Clone>(&path, wanted).or_else(|| {
+        extended_attributes::<u64>(&path, libc::ATTR_CMNEXT_PRIVATESIZE)
+            .map(|(returned, private_size)| (returned, Clone { private_size, id: 0, count: 0 }))
+    })?;
+    if returned & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+        return None;
+    }
+    let family = (flags & EF_SHARES_ALL_BLOCKS != 0
+        && returned & libc::ATTR_CMNEXT_CLONEID != 0
+        && returned & ATTR_CMNEXT_CLONE_REFCNT != 0)
+        .then_some((clone.id, clone.count));
+    Some(Cloned { unique: clone.private_size, family })
+}
+
+/// The `ATTR_CMNEXT_*` attributes in `wanted`, laid out in bit order as `T`
+/// (invalid ones zeroed), and which of them the file system returned.
+#[cfg(target_os = "macos")]
+fn extended_attributes<T: Copy>(path: &std::ffi::CStr, wanted: libc::attrgroup_t) -> Option<(libc::attrgroup_t, T)> {
+    #[repr(C, packed(4))]
+    struct Reply<T> {
         length: u32,
         returned: libc::attribute_set_t,
-        value: u64,
+        values: T,
     }
     let mut request = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -109,25 +141,25 @@ fn extended_attribute(path: &std::ffi::CStr, attribute: libc::attrgroup_t) -> Op
         volattr: 0,
         dirattr: 0,
         fileattr: 0,
-        forkattr: attribute,
+        forkattr: wanted,
     };
-    let mut reply = std::mem::MaybeUninit::<Reply>::zeroed();
-    // SAFETY: the request asks for exactly the fields `Reply` lays out, and
-    // the call writes at most `size_of::<Reply>()` bytes.
+    let mut reply = std::mem::MaybeUninit::<Reply<T>>::zeroed();
+    // SAFETY: `T` lays out exactly the attributes in `wanted`, packing keeps
+    // unsupported ones in place, and the call writes at most the reply's size.
     let reply = unsafe {
         let status = libc::getattrlist(
             path.as_ptr(),
             (&raw mut request).cast(),
             reply.as_mut_ptr().cast(),
-            std::mem::size_of::<Reply>(),
-            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+            std::mem::size_of::<Reply<T>>(),
+            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_PACK_INVAL_ATTRS,
         );
         (status == 0).then(|| reply.assume_init())?
     };
-    (reply.returned.forkattr & attribute != 0).then_some(reply.value)
+    Some((reply.returned.forkattr, reply.values))
 }
 #[cfg(not(target_os = "macos"))]
-pub fn unique_size(_path: &Path) -> Option<u64> {
+pub fn cloned(_path: &Path) -> Option<Cloned> {
     None
 }
 
