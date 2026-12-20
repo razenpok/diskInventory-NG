@@ -62,10 +62,15 @@ pub fn export_csv(path: &Path, stats: &[KindStat], metric: SizeMetric) -> io::Re
 }
 
 fn write_csv(mut writer: impl Write, stats: &[KindStat], metric: SizeMetric) -> io::Result<()> {
-    writer.write_all(b"Kind,Files,Logical Bytes,Allocated Bytes\r\n")?;
+    let unique = SizeMetric::ALL.contains(&SizeMetric::Unique);
+    writer.write_all(if unique { b"Kind,Files,Logical Bytes,Allocated Bytes,Unique Bytes\r\n" } else { b"Kind,Files,Logical Bytes,Allocated Bytes\r\n" })?;
     for (_, kind) in sorted(stats, metric) {
-        writeln!(writer, "\"{}\",{},{},{}\r",
+        write!(writer, "\"{}\",{},{},{}",
             kind.name.replace('"', "\"\""), kind.count, kind.sizes.logical, kind.sizes.allocated)?;
+        if unique {
+            write!(writer, ",{}", kind.sizes.unique)?;
+        }
+        writer.write_all(b"\r\n")?;
     }
     Ok(())
 }
@@ -88,11 +93,16 @@ mod tests {
     #[test]
     fn csv_escapes_kind_and_omits_empty_totals() {
         let stats = [
-            KindStat { name: ".a,\"b".into(), sizes: Sizes { logical: 10, allocated: 8 }, count: 1, color: [0; 3] },
+            KindStat { name: ".a,\"b".into(), sizes: Sizes { logical: 10, allocated: 8, unique: 8 }, count: 1, color: [0; 3] },
             KindStat { name: ".gone".into(), sizes: Sizes::default(), count: 0, color: [0; 3] },
         ];
         let mut output = Vec::new();
         write_csv(&mut output, &stats, SizeMetric::Allocated).unwrap();
-        assert_eq!(output, b"Kind,Files,Logical Bytes,Allocated Bytes\r\n\".a,\"\"b\",1,10,8\r\n");
+        let expected: &[u8] = if cfg!(target_os = "macos") {
+            b"Kind,Files,Logical Bytes,Allocated Bytes,Unique Bytes\r\n\".a,\"\"b\",1,10,8,8\r\n"
+        } else {
+            b"Kind,Files,Logical Bytes,Allocated Bytes\r\n\".a,\"\"b\",1,10,8\r\n"
+        };
+        assert_eq!(output, expected);
     }
 }

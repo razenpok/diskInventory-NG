@@ -78,6 +78,59 @@ pub fn disk_size(md: &Metadata) -> u64 {
     md.len()
 }
 
+/// Bytes no APFS clone shares with this file, or `None` for a file that was
+/// never cloned. Asking only cloned files is faster, and keeps snapshots from
+/// zeroing every older file.
+#[cfg(target_os = "macos")]
+pub fn unique_size(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let flags = extended_attribute(&path, libc::ATTR_CMNEXT_EXT_FLAGS)?;
+    if flags & EF_MAY_SHARE_BLOCKS == 0 {
+        return None;
+    }
+    extended_attribute(&path, libc::ATTR_CMNEXT_PRIVATESIZE)
+}
+
+/// One 64-bit `ATTR_CMNEXT_*` attribute of the file at `path`.
+#[cfg(target_os = "macos")]
+fn extended_attribute(path: &std::ffi::CStr, attribute: libc::attrgroup_t) -> Option<u64> {
+    #[repr(C, packed(4))]
+    struct Reply {
+        length: u32,
+        returned: libc::attribute_set_t,
+        value: u64,
+    }
+    let mut request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: attribute,
+    };
+    let mut reply = std::mem::MaybeUninit::<Reply>::zeroed();
+    // SAFETY: the request asks for exactly the fields `Reply` lays out, and
+    // the call writes at most `size_of::<Reply>()` bytes.
+    let reply = unsafe {
+        let status = libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut request).cast(),
+            reply.as_mut_ptr().cast(),
+            std::mem::size_of::<Reply>(),
+            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+        );
+        (status == 0).then(|| reply.assume_init())?
+    };
+    (reply.returned.forkattr & attribute != 0).then_some(reply.value)
+}
+#[cfg(not(target_os = "macos"))]
+pub fn unique_size(_path: &Path) -> Option<u64> {
+    None
+}
+
 /// Identity of a file with several hard links, so it is counted only once.
 #[cfg(unix)]
 pub fn hard_link_id(md: &Metadata) -> Option<(u64, u64)> {

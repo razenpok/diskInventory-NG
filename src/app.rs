@@ -17,6 +17,8 @@ use eframe::egui::{
 use crate::file_actions::{Action as FileAction, Job as FileJob, Request as FileRequest, Selection};
 use crate::platform::{self, CMD, REVEAL_LABEL};
 use crate::scan::{self, Progress, SizeMetric, Tree, NO_KIND};
+
+const UNIQUE_HINT: &str = "Space that deleting would free: blocks shared with APFS clones (such as pnpm copies) count only while another copy keeps them, so copies that are all inside one folder count as 0";
 use crate::search::{self, BrowseMode, SortBy};
 use crate::treemap::{self, Layout};
 use crate::volumes::{self, Volume};
@@ -652,8 +654,11 @@ impl App {
                 egui::ComboBox::from_id_salt("size_metric")
                     .selected_text(self.size_metric.label())
                     .show_ui(ui, |ui| {
-                        for metric in [SizeMetric::Allocated, SizeMetric::Logical] {
-                            ui.selectable_value(&mut self.size_metric, metric, metric.label());
+                        for &metric in SizeMetric::ALL {
+                            let option = ui.selectable_value(&mut self.size_metric, metric, metric.label());
+                            if metric == SizeMetric::Unique {
+                                option.on_hover_text(UNIQUE_HINT);
+                            }
                         }
                     })
                     .response.on_hover_text("Size used to sort files and draw the treemap");
@@ -906,9 +911,12 @@ impl App {
             ui.label("Kind");
             ui.label(tree.kind_name(sel));
             ui.end_row();
-            for metric in [SizeMetric::Allocated, SizeMetric::Logical] {
+            for &metric in SizeMetric::ALL {
                 let size = sizes.get(metric);
-                ui.label(metric.label());
+                let label = ui.label(metric.label());
+                if metric == SizeMetric::Unique {
+                    label.on_hover_text(UNIQUE_HINT);
+                }
                 ui.label(format!("{} ({} bytes)", fmt_size(size), size));
                 ui.end_row();
             }

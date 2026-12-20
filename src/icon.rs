@@ -25,7 +25,7 @@ fn sample_tree() -> Tree {
     for files in SAMPLE {
         let dir = tree.push_child(0, "", Sizes::default(), NO_KIND);
         for &(size, kind) in *files {
-            let sizes = Sizes { allocated: size, logical: size };
+            let sizes = Sizes { allocated: size, logical: size, unique: size };
             tree.push_child(dir, "", sizes, kind);
         }
     }

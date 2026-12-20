@@ -583,7 +583,7 @@ mod tests {
         let kind = crate::scan::KindStat { name: ".txt".into(), sizes: Sizes::default(), count: 3, color: [0; 3] };
         let mut tree = Tree::synthetic(vec![kind]);
         for (name, size) in [("b.txt", 20), ("a.txt", 30), ("c.txt", 10)] {
-            tree.push_child(0, name, Sizes { allocated: size, logical: size }, 0);
+            tree.push_child(0, name, Sizes { allocated: size, logical: size, unique: size }, 0);
         }
         let names = |sort, reverse| {
             let rows = browse(&tree, BrowseMode::Files, None, "", SizeMetric::Logical, sort, reverse).unwrap();

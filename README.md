@@ -39,7 +39,7 @@ downloads, caches and VM images jump right out.
   (≈1.4 million entries in under 7 seconds on an Apple Silicon Mac, warm cache).
 - **File kinds** — every extension with its total size and file count,
   coloured like the treemap. Click one to list its files or export all kinds to CSV.
-- **Size metrics** — switch between on-disk and logical sizes in the toolbar.
+- **Size metrics** — switch between on-disk, allocated and logical sizes in the toolbar.
 - **Scan coverage** — the results show how many folders had read errors.
 - **Browse** — search all files, find the largest folders, or group a file kind by folder.
   Sort results by name, size, file count, or modification time. Queries support wildcards,
@@ -139,9 +139,11 @@ cargo run --release -- --scan-only ~/Library
 | [`src/kinds.rs`](src/kinds.rs) | File kind colour palette |
 | [`scripts/`](scripts) | Packaging: `.app` + DMG, Linux tarball + AppImage, Windows zip |
 
-On macOS and Linux, the default size is allocated bytes on disk (blocks × 512).
-Logical size is the file's reported length in bytes. On Windows both metrics
-currently show the file's reported length.
+On macOS, the default size is what deleting a file would free: its allocated
+bytes minus blocks shared with APFS clones. Allocated size is
+blocks × 512, and the default on Linux. Logical size is the file's reported
+length in bytes. On Windows both metrics currently show the file's reported
+length.
 
 ## 🙏 Acknowledgements
 

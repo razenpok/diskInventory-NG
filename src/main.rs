@@ -23,7 +23,8 @@ fn main() -> eframe::Result<()> {
             let path = std::path::PathBuf::from(args.get(1).expect("--scan-only <path>"));
             let start = std::time::Instant::now();
             let tree = scan::scan(&path, &scan::Progress::default()).expect("scan cancelled");
-            println!("{} bytes, {} files, {} nodes in {:.2?}", tree.sizes(0).allocated, tree.files(0), tree.nodes.len(), start.elapsed());
+            let sizes = tree.sizes(0);
+            println!("{} bytes ({} unique), {} files, {} nodes in {:.2?}", sizes.allocated, sizes.unique, tree.files(0), tree.nodes.len(), start.elapsed());
             if tree.unreadable_dirs > 0 {
                 eprintln!("Folders with read errors: {}. Totals may be incomplete.", tree.unreadable_dirs);
             }

@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn cushions_separate_same_kind_files_and_focus_preserves_hit_targets() {
-        let sizes = Sizes { allocated: 1, logical: 1 };
+        let sizes = Sizes { allocated: 1, logical: 1, unique: 1 };
         let stat = |rank| KindStat { name: String::new(), color: kinds::color_for_rank(rank), count: 1, sizes };
         let mut tree = Tree::synthetic(vec![stat(0), stat(1)]);
         for (name, kind) in [("a", 0), ("b", 0), ("c", 1)] {

@@ -18,17 +18,27 @@ use crate::platform;
 /// Kind index used for directories.
 pub const NO_KIND: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SizeMetric {
-    #[default]
     Allocated,
     Logical,
+    Unique,
+}
+
+impl Default for SizeMetric {
+    fn default() -> Self {
+        Self::ALL[0]
+    }
 }
 
 impl SizeMetric {
+    /// The metrics this platform can measure, the default first.
+    pub const ALL: &[Self] = if cfg!(target_os = "macos") { &[Self::Unique, Self::Allocated, Self::Logical] } else { &[Self::Allocated, Self::Logical] };
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Allocated => "Size on Disk",
+            Self::Allocated if cfg!(target_os = "macos") => "Allocated Size",
+            Self::Allocated | Self::Unique => "Size on Disk",
             Self::Logical => "Logical Size",
         }
     }
@@ -38,6 +48,8 @@ impl SizeMetric {
 pub struct Sizes {
     pub allocated: u64,
     pub logical: u64,
+    /// Allocated bytes not shared with an APFS clone.
+    pub unique: u64,
 }
 
 impl Sizes {
@@ -45,6 +57,7 @@ impl Sizes {
         match metric {
             SizeMetric::Allocated => self.allocated,
             SizeMetric::Logical => self.logical,
+            SizeMetric::Unique => self.unique,
         }
     }
 }
@@ -53,6 +66,7 @@ impl AddAssign for Sizes {
     fn add_assign(&mut self, rhs: Self) {
         self.allocated += rhs.allocated;
         self.logical += rhs.logical;
+        self.unique += rhs.unique;
     }
 }
 
@@ -60,6 +74,7 @@ impl SubAssign for Sizes {
     fn sub_assign(&mut self, rhs: Self) {
         self.allocated -= rhs.allocated;
         self.logical -= rhs.logical;
+        self.unique -= rhs.unique;
     }
 }
 
@@ -67,10 +82,13 @@ impl SubAssign for Sizes {
 const NONE: u32 = u32::MAX;
 
 // `Node::meta` packs, from the lowest bit: permission bits (12), owner
-// index (10), storage code (3), allocated-size code (2) and five flags.
+// index (9), a flag, storage code (3), allocated-size code (2) and five flags.
 const MODE_MASK: u32 = 0o7777;
 const OWNER_SHIFT: u32 = 12;
-const OWNER_MASK: u32 = 0x3ff;
+const OWNER_MASK: u32 = 0x1ff;
+/// Some of the file's blocks are shared; its unique size is in
+/// `Exceptions::unique`, or zero when absent.
+const SHARED: u32 = 1 << 21;
 const STORAGE_SHIFT: u32 = 22;
 const STORAGE_MASK: u32 = 0x7;
 const ALLOC_SHIFT: u32 = 25;
@@ -210,6 +228,7 @@ struct LinkGroup {
 struct Exceptions {
     logical: HashMap<u32, u64>,
     allocated: HashMap<u32, u64>,
+    unique: HashMap<u32, u64>,
     ino: HashMap<u32, u64>,
 }
 
@@ -217,12 +236,14 @@ impl Exceptions {
     fn remove(&mut self, idx: u32) {
         self.logical.remove(&idx);
         self.allocated.remove(&idx);
+        self.unique.remove(&idx);
         self.ino.remove(&idx);
     }
 
     fn absorb(&mut self, other: Exceptions, slot: impl Fn(u32) -> u32) {
         self.logical.extend(other.logical.into_iter().map(|(idx, v)| (slot(idx), v)));
         self.allocated.extend(other.allocated.into_iter().map(|(idx, v)| (slot(idx), v)));
+        self.unique.extend(other.unique.into_iter().map(|(idx, v)| (slot(idx), v)));
         self.ino.extend(other.ino.into_iter().map(|(idx, v)| (slot(idx), v)));
     }
 }
@@ -473,7 +494,7 @@ struct Owners {
 }
 
 impl Owners {
-    /// A node has room for 1,024 distinct triples, far more than a real
+    /// A node has room for 512 distinct triples, far more than a real
     /// disk has; past that, entries are shown without owner details.
     fn intern(&mut self, owner: (u64, u32, u32)) -> Option<u32> {
         if let Some(&id) = self.index.get(&owner) {
@@ -603,9 +624,13 @@ impl Tree {
             self.exceptions.allocated.insert(key, sizes.allocated);
             ALLOC_OTHER
         };
+        let shared = sizes.unique != sizes.allocated;
+        if shared && sizes.unique != 0 {
+            self.exceptions.unique.insert(key, sizes.unique);
+        }
         let node = &mut self.nodes[idx];
         node.size = size;
-        node.meta = node.meta & !(ALLOC_MASK << ALLOC_SHIFT) | code << ALLOC_SHIFT;
+        node.meta = node.meta & !(ALLOC_MASK << ALLOC_SHIFT) & !SHARED | code << ALLOC_SHIFT | if shared { SHARED } else { 0 };
     }
 
     /// A file's own sizes, whether or not this path counts them.
@@ -622,7 +647,8 @@ impl Tree {
             ALLOC_LOGICAL => logical,
             _ => self.exceptions.allocated[&key],
         };
-        Sizes { allocated, logical }
+        let unique = if node.meta & SHARED != 0 { self.exceptions.unique.get(&key).copied().unwrap_or(0) } else { allocated };
+        Sizes { allocated, logical, unique }
     }
 
     /// Adds `sizes` and `files` to `folder` and every folder above it, and
@@ -1172,7 +1198,9 @@ impl Walker<'_> {
             let sizes = if is_dir {
                 Sizes::default()
             } else {
-                Sizes { allocated: platform::disk_size(&metadata), logical: metadata.len() }
+                let allocated = platform::disk_size(&metadata);
+                let unique = if metadata.is_file() && allocated > 0 { platform::unique_size(&entry.path()) } else { None };
+                Sizes { allocated, logical: metadata.len(), unique: unique.map_or(allocated, |unique| unique.min(allocated)) }
             };
             let name = entry.file_name();
             let entry = Entry {
@@ -1375,7 +1403,7 @@ impl Scanner {
 
         // Order kinds by size and remap the indices stored in the nodes.
         let mut order: Vec<usize> = (0..tree.kinds.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(tree.kinds[i].sizes.allocated));
+        order.sort_by_key(|&i| std::cmp::Reverse(tree.kinds[i].sizes.get(SizeMetric::default())));
         let mut remap = vec![0u32; order.len()];
         for (new, &old) in order.iter().enumerate() {
             remap[old] = new as u32;
@@ -1573,19 +1601,22 @@ mod tests {
     fn packed_sizes_round_trip() {
         const GIB: u64 = 1 << 30;
         let cases = [
-            (0, 0),
-            (4096, 1),
-            (4096, 4095),
-            (4096, 4096),
-            (8192, 4097),
-            (0, 10),
-            (10, 10),
-            (12_288, 100),
-            ((u64::from(u32::MAX) - 1).next_multiple_of(4096), u64::from(u32::MAX) - 1),
-            (u64::from(u32::MAX).next_multiple_of(4096), u64::from(u32::MAX)),
-            (4096, 5 * GIB),
-            (6 * GIB, 5 * GIB),
-            (5 * GIB, 5 * GIB),
+            (0, 0, 0),
+            (4096, 1, 4096),
+            (4096, 4095, 4096),
+            (4096, 4096, 4096),
+            (8192, 4097, 8192),
+            (0, 10, 0),
+            (10, 10, 10),
+            (12_288, 100, 12_288),
+            ((u64::from(u32::MAX) - 1).next_multiple_of(4096), u64::from(u32::MAX) - 1, (u64::from(u32::MAX) - 1).next_multiple_of(4096)),
+            (u64::from(u32::MAX).next_multiple_of(4096), u64::from(u32::MAX), u64::from(u32::MAX).next_multiple_of(4096)),
+            (4096, 5 * GIB, 4096),
+            (6 * GIB, 5 * GIB, 6 * GIB),
+            (5 * GIB, 5 * GIB, 5 * GIB),
+            (8192, 8000, 0),
+            (8192, 8000, 4096),
+            (6 * GIB, 5 * GIB, 0),
         ];
         let kind = KindStat { name: ".bin".into(), sizes: Sizes::default(), count: 0, color: [0; 3] };
         let mut tree = Tree::synthetic(vec![kind]);
@@ -1593,13 +1624,13 @@ mod tests {
         let files: Vec<usize> = cases
             .iter()
             .enumerate()
-            .map(|(i, &(allocated, logical))| tree.push_child(folder, &format!("{i}.bin"), Sizes { allocated, logical }, 0))
+            .map(|(i, &(allocated, logical, unique))| tree.push_child(folder, &format!("{i}.bin"), Sizes { allocated, logical, unique }, 0))
             .collect();
-        for (&idx, &(allocated, logical)) in files.iter().zip(&cases) {
-            assert_eq!(tree.entry_sizes(idx), Sizes { allocated, logical }, "case {idx}");
+        for (&idx, &(allocated, logical, unique)) in files.iter().zip(&cases) {
+            assert_eq!(tree.entry_sizes(idx), Sizes { allocated, logical, unique }, "case {idx}");
         }
-        let total = cases.iter().fold(Sizes::default(), |mut sum, &(allocated, logical)| {
-            sum += Sizes { allocated, logical };
+        let total = cases.iter().fold(Sizes::default(), |mut sum, &(allocated, logical, unique)| {
+            sum += Sizes { allocated, logical, unique };
             sum
         });
         assert_eq!(tree.sizes(0), total);
@@ -1630,7 +1661,8 @@ mod tests {
                 assert_eq!(details.identity, (metadata.dev(), metadata.ino()), "{}", path.display());
                 assert_eq!(u64::from(details.links), metadata.nlink(), "{}", path.display());
                 if !metadata.is_dir() {
-                    let expected = Sizes { allocated: crate::platform::disk_size(&metadata), logical: metadata.len() };
+                    let allocated = crate::platform::disk_size(&metadata);
+                    let expected = Sizes { allocated, logical: metadata.len(), unique: allocated };
                     assert_eq!(tree.entry_sizes(idx), expected, "{}", path.display());
                 }
             }
@@ -1649,6 +1681,35 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clones_count_only_their_unshared_blocks() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("dinv-clone-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("original.bin"), vec![7u8; 1 << 20]).unwrap();
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        for name in ["clone.bin", "edited.bin"] {
+            // SAFETY: both arguments are valid NUL-terminated paths.
+            assert_eq!(unsafe { libc::clonefile(c(&root.join("original.bin")).as_ptr(), c(&root.join(name)).as_ptr(), 0) }, 0);
+        }
+        let mut edited = fs::OpenOptions::new().write(true).open(root.join("edited.bin")).unwrap();
+        std::io::Write::write_all(&mut edited, &[1u8; 4096]).unwrap();
+        edited.sync_all().unwrap();
+
+        let mut tree = scan(&root, &Progress::default()).unwrap();
+        tree.sort_by_size(SizeMetric::Unique);
+        tree.check_invariants(SizeMetric::Unique);
+        let sizes = |name| tree.entry_sizes(find(&tree, name));
+        assert_eq!((sizes("original.bin").allocated, sizes("original.bin").unique), (1 << 20, 0));
+        assert_eq!((sizes("clone.bin").allocated, sizes("clone.bin").unique), (1 << 20, 0));
+        let edited = sizes("edited.bin");
+        assert!(edited.unique > 0 && edited.unique < edited.allocated, "{edited:?}");
+        assert_eq!(tree.sizes(0).unique, edited.unique);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn switching_size_metric_keeps_invariants() {
         let root = std::env::temp_dir().join(format!("dinv-metric-test-{}", std::process::id()));
@@ -1659,7 +1720,7 @@ mod tests {
         write(&root.join("three.bin"), 4097);
         let mut tree = scan(&root, &Progress::default()).unwrap();
         tree.check_invariants(SizeMetric::Allocated);
-        for metric in [SizeMetric::Logical, SizeMetric::Allocated, SizeMetric::Logical] {
+        for metric in [SizeMetric::Logical, SizeMetric::Unique, SizeMetric::Allocated, SizeMetric::Logical] {
             tree.sort_by_size(metric);
             tree.check_invariants(metric);
         }
